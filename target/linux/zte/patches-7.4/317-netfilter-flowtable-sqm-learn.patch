@@ -8974,8 +8974,8 @@ index 0000000..9fdbe27
 +		if (flow_rule->rule->action.num_entries >=
 +		    NF_SQM_RULE_ACT_LIMIT)
 +			return -E2BIG;
-+		act = &flow_rule->rule->action.entries[
-+			flow_rule->rule->action.num_entries++];
++		flow_rule->rule->action.num_entries++;
++		act = &flow_rule->rule->action.entries[flow_rule->rule->action.num_entries - 1];
 +		memset(act, 0, sizeof(*act));
 +		act->id = FLOW_ACTION_PRIORITY;
 +		act->hw_stats = FLOW_ACTION_HW_STATS_ANY;
@@ -8996,8 +8996,8 @@ index 0000000..9fdbe27
 +			if (flow_rule->rule->action.num_entries >=
 +			    NF_SQM_RULE_ACT_LIMIT)
 +				return -E2BIG;
-+			act = &flow_rule->rule->action.entries[
-+				flow_rule->rule->action.num_entries++];
++			flow_rule->rule->action.num_entries++;
++			act = &flow_rule->rule->action.entries[flow_rule->rule->action.num_entries - 1];
 +			memset(act, 0, sizeof(*act));
 +			act->id = FLOW_ACTION_MANGLE;
 +			act->hw_stats = FLOW_ACTION_HW_STATS_ANY;
@@ -9039,8 +9039,8 @@ index 0000000..9fdbe27
 +			if (flow_rule->rule->action.num_entries >=
 +			    NF_SQM_RULE_ACT_LIMIT)
 +				return -E2BIG;
-+			act = &flow_rule->rule->action.entries[
-+				flow_rule->rule->action.num_entries++];
++			flow_rule->rule->action.num_entries++;
++			act = &flow_rule->rule->action.entries[flow_rule->rule->action.num_entries - 1];
 +			memset(act, 0, sizeof(*act));
 +			act->id = FLOW_ACTION_POLICE;
 +			act->hw_stats = FLOW_ACTION_HW_STATS_ANY;
@@ -9084,8 +9084,8 @@ index 0000000..9fdbe27
 +			if (flow_rule->rule->action.num_entries >=
 +			    NF_SQM_RULE_ACT_LIMIT)
 +				return -E2BIG;
-+			act = &flow_rule->rule->action.entries[
-+				flow_rule->rule->action.num_entries++];
++			flow_rule->rule->action.num_entries++;
++			act = &flow_rule->rule->action.entries[flow_rule->rule->action.num_entries - 1];
 +			memset(act, 0, sizeof(*act));
 +			act->id = FLOW_ACTION_POLICE;
 +			act->hw_stats = FLOW_ACTION_HW_STATS_ANY;
