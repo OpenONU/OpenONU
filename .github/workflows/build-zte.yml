@@ -7,6 +7,9 @@ concurrency:
   group: build-zte-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build ZTE ZX279133/ZX279132 PON ONU Fleet (Linux 7.4)
@@ -218,7 +221,7 @@ jobs:
           ### OpenONU ZTE PON ONU Firmware Build Summary
           - **Kernel**: Linux 7.4-rc6 (`target/linux/zte/zx279133`, all 90 platform patches, NPPT NPU, BTTL SEC/TRNG, PON, WOE, and 15 ONU device trees ported from `fxfall/ZWRT`)
           - **Formats**: `*-squashfs-sysupgrade.bin` (14 flashable profiles) + `*-initramfs.itb` (all 15 RAM-boot recovery profiles; `zte_f7615mv3` is Stage-1 initramfs-only)
-          - **Hardware Stack**: Native XG-PON / XGS-PON / GPON / 10G-EPON (`/dev/zte-pon` + `zte-pond` + `zte-pon-calibrate` multi-BOSA auto-detection), NPPT NPU L2/L3/VLAN/PPPoE/NAT44/NAT66/4in6/WireGuard/IPsec/GRE/VXLAN hardware flowtable offload, Unified NPU Smart SQM v5 + 32 MiB SE-DDR, Zero-polling NPU L7 Behavior Audit (`luci-app-zte-audit`), Dedicated IPTV (Bridge / pure-fw4 OMCProxy / MSD Hub), BTTL SEC/TRNG hardware crypto (24 algorithms + `/dev/crypto` + kTLS), `kmod-npu-tun` 64-frame batched XDP TUN offload, MT7916 Wi-Fi 6 WOE 0-CPU hardware offload (`mt76`), QCN9224 Wi-Fi 7 (`ath12k` on `backports-7.2`), ZX279201 10GBASE-R companion switch & FTTR downlink OLT (`zte-fttrd`), FullCone NAT, DAE eBPF/BTF, Tailscale, WireGuard, Samba 4, OpenONU LuCI Theme + Simplified Chinese
+          - **Hardware Stack**: Native XG-PON / XGS-PON / GPON / 10G-EPON (`/dev/zte-pon` + `zte-pond` + `zte-pon-calibrate` multi-BOSA auto-detection), NPPT NPU L2/L3/VLAN/PPPoE/NAT44/NAT66/4in6/WireGuard/IPsec/GRE/VXLAN hardware flowtable offload, Unified NPU Smart SQM v5 + 32 MiB SE-DDR, Zero-polling NPU L7 Behavior Audit (`luci-app-zte-audit`), Dedicated IPTV (Bridge / pure-fw4 OMCProxy / MSD Hub), BTTL SEC/TRNG hardware crypto (24 algorithms + `/dev/crypto` + kTLS), `kmod-npu-tun` 64-frame batched XDP TUN offload, MT7916 Wi-Fi 6 WOE 0-CPU hardware offload (`mt76`), QCN9224 Wi-Fi 7 (`ath12k` on `backports-7.2`), ZX279201 10GBASE-R companion switch & FTTR downlink OLT (`zte-fttrd`), FullCone NAT, DAE eBPF/BTF, Tailscale, WireGuard, Samba 4, default `nf_conntrack_max=65536`, OpenONU LuCI Theme + Live 4-Chart Homepage Telemetry + Simplified Chinese
 
           ### Supported ZTE PON ONU Devices (15 Profiles)
           | Profile | Board | SoC / Flash Layout | Interfaces | Wireless / Extra |
@@ -239,10 +242,15 @@ jobs:
           | `zte_g7615v2` | ZTE ZXHN G7615V2 | ZX279133, `nand-ubi` | 1× 2.5G (ZX279201) + 3× GE, 10G PON | MT7916 Wi-Fi 6 (WOE) |
           | `zte_g7715v5` | ZTE ZXHN G7715V5 | ZX279133, `nand-ubi` | 1× 2.5G (ZX279201) + 3× GE, 10G PON | QCN9224 Wi-Fi 7 (`ath12k` dual-MAC) |
 
-          > **Note**: Always back up vendor calibration partitions (`parameter tags`, `wlan`, `usercfg`) and verify `cat /tmp/sysinfo/board_name` + `SHA256SUMS.txt` before flashing (`sysupgrade -T <image>`). For `zte_g7615` (ZX279132), Syzygy dual-UBI U-Boot is required before flashing `sysupgrade.bin`.
+          > **Note**: Always back up vendor calibration partitions (`parameter tags`, `wlan`, `usercfg`) and verify `cat /tmp/sysinfo/board_name` + `SHA256SUMS.txt` before flashing (`sysupgrade -T <image>`). For `zte_g7615` (ZX279132), Syzygy dual-UBI U-Boot is required before flashing `sysupgrade.bin`. Built from commit `${{ github.sha }}`.
           NOTES
           gh release create "$TAG" release_assets/* \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
+            --title "$TITLE" \
+            --notes-file release_notes.md \
+          || gh release create "$TAG" release_assets/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.ref_name }}" \
             --title "$TITLE" \
             --notes-file release_notes.md

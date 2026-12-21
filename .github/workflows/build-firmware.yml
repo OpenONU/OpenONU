@@ -179,6 +179,9 @@ jobs:
           - **Features**: PON Stack, DAE eBPF/BTF, FullCone NAT, USB 3.0 + Samba 4, WireGuard, Tailscale, OpenONU LuCI Theme (Default) + Simplified Chinese
 
           ### Key Fixes in This Build
+          - **Live Homepage Telemetry Dashboard**: Added 4 HiDPI smooth spline history charts on the LuCI homepage (Real-Time Network Speed RX/TX, CPU Temperature, CPU Frequency, Memory Usage) + active conntrack indicator backed by a 4-minute RAM ring buffer (`luci.openonu`).
+          - **Default Max Conntrack Increased to `65536`**: Raised `net.netfilter.nf_conntrack_max=65536` out of the box across all targets.
+          - **OpenONU Theme Fixes (`luci-theme-openonu`)**: Fixed modal dropdown clipping/upward height collapse, multi-column table right-edge overflow, dark-mode `zonebadge` contrast, and `Save & Apply` ComboButton sizing.
           - **SkyHigh SPI-NAND (`S35ML01G3/02G3/04G3`) Premature Ready Workaround**: Eliminates spurious UBI bit-flip warnings and unnecessary PEB scrubbing on Nokia XG-040G-MD / XG-040G-TF / XG-040G-MF (`SPINAND_PREMATURE_READY_QUIRK` + 15-25 us settle confirmation across read/write/erase/reset).
           - **XG-PON Multicast GEM Hardware Gate (`multicast_gem_rx`)**: Automatically closes multicast GEM reception at the silicon MAC level when no active IGMP/MLD multicast subscribers exist on `pon0` (with hitless multicast-only updates that never drop PPPoE, plus automatic L2 IPTV bridge synergy), stopping unsolicited OLT garbage multicast floods on HG5585F and other AN758x boards.
           - **IPTV 802.1p Egress QoS & Non-Destructive Boot**: Properly configures egress VLAN PCP priority mapping (`omcproxy` + `luci-app-iptv`) without wiping user WAN/LAN settings on boot.
@@ -200,10 +203,15 @@ jobs:
           - Nokia XG-040G-MF (`nokia_xg-040g-mf-ubi`)
           - FiberHome HG5580A / HG5380A (`fiberhome_hg5580a-ubi`)
 
-          > **Note**: Always back up vendor calibration partitions (`factory` / `bosa` / `ri` / `reservearea`) and verify `SHA256SUMS.txt` before flashing.
+          > **Note**: Always back up vendor calibration partitions (`factory` / `bosa` / `ri` / `reservearea`) and verify `SHA256SUMS.txt` before flashing. Built from commit `${{ github.sha }}`.
           NOTES
           gh release create "$TAG" release_assets/* \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
+            --title "$TITLE" \
+            --notes-file release_notes.md \
+          || gh release create "$TAG" release_assets/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.ref_name }}" \
             --title "$TITLE" \
             --notes-file release_notes.md

@@ -7,6 +7,9 @@ concurrency:
   group: build-rtl9617c-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build RTL9617C Fleet (Linux 7.4 .itb)
@@ -247,6 +250,7 @@ jobs:
             - Fixed Linux 7.4 `drivers/pinctrl/Makefile` gating so `pinctrl-taurus` (`realtek,taurus-pinctrl`) is properly linked into the kernel `Image` (fixing GPIO, LEDs, Reset key, PCIe Wi-Fi, I2C/BOSA, PON, and USB probe).
             - Enforced strict RTL9617C U-Boot memory-window compliance: every `.itb` (both `sysupgrade.itb` and `initramfs-recovery.itb`) is strictly `< 48 MiB` (below `0x08000000 - 0x05000000`) and uncompressed kernel `Image` is strictly `< 16 MiB` (below `0x09000000` NI packet memory).
             - Synced latest upstream fixes: OEM `ca-ne` quad GPHY `revB` MCU voltage & SRAM patches (`ocp_timeout=0xff`, fixing `lan2..lan4` link negotiation on Youhua PT1570/PT1500), Winbond `W25N04KVZEIR` 512 MiB NAND geometry fix, WDS `AP_VLAN` flowtable fallback, and TYFCA1 `700 MHz` default CPU OPP.
+            - **OpenONU Platform Upgrades**: Default `net.netfilter.nf_conntrack_max=65536`, live 4-chart LuCI homepage telemetry dashboard (Real-Time Network Speed RX/TX, CPU Temperature, CPU Frequency, Memory Usage), and OpenONU theme dropdown/table layout fixes.
           - **Format**: FIT `.itb` (`-squashfs-sysupgrade.itb` and `-initramfs-recovery.itb`)
           - **Hardware Stack**: 10G EPON / XG(S)-PON + BOSA DDMI, Dual-core 800 MHz Taroko MIPS PE0/PE1 (`pe-offload.bin` + `pe-radio.bin` WFO), RTL8852CE + RTL8192XBE AP firmware 0.27.112 + shared-LED, L2/L3 FE + TE 8-VoQ + POL1/POL2 + WRED, L2TP/PPTP/DS-Lite/6RD/macvlan hardware offload, Native ARM64 FXS, First-packet L7 DPI (`kmod-rtl9617c-dpi`), FullCone NAT (hashed O(1) + batched GC), Tailscale, WireGuard, Samba 4, OpenONU LuCI Theme + Simplified Chinese
 
@@ -264,10 +268,15 @@ jobs:
           | `tianyi_tyfza1_2p5g_asic` | Tianyi TYFZA1 2.5G ASIC | 1× 2.5G + 3× GE, 10G PON | RTL8852CE + RTL8192XBE (WFO) | FXS + UMM1001M FTTR ASIC |
           | `tianyi_tyfza1_4ge_asic` | Tianyi TYFZA1 4GE ASIC | 4× GE, 10G PON | RTL8852CE + RTL8192XBE (WFO) | FXS + UMM1001M FTTR ASIC |
 
-          > **Flashing Note**: Always back up vendor calibration partitions and verify `cat /tmp/sysinfo/board_name` + `SHA256SUMS.txt` before flashing (`sysupgrade -T <image.itb>`). When migrating from ImmortalWrt (`opkg`) to OpenONU (`apk`), **do NOT keep settings** (`sysupgrade -n`). For U-Boot Web Recovery (`http://192.168.0.1`), always connect to a **1G LAN port** (2.5G PHY is not active in U-Boot).
+          > **Flashing Note**: Always back up vendor calibration partitions and verify `cat /tmp/sysinfo/board_name` + `SHA256SUMS.txt` before flashing (`sysupgrade -T <image.itb>`). When migrating from ImmortalWrt (`opkg`) to OpenONU (`apk`), **do NOT keep settings** (`sysupgrade -n`). For U-Boot Web Recovery (`http://192.168.0.1`), always connect to a **1G LAN port** (2.5G PHY is not active in U-Boot). Built from commit `${{ github.sha }}`.
           NOTES
           gh release create "$TAG" release_assets/* \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
+            --title "$TITLE" \
+            --notes-file release_notes.md \
+          || gh release create "$TAG" release_assets/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.ref_name }}" \
             --title "$TITLE" \
             --notes-file release_notes.md
