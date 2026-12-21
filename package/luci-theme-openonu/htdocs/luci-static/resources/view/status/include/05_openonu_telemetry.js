@@ -457,8 +457,9 @@ return baseclass.extend({
 			this._samples.shift();
 
 		var ifaces = Array.isArray(this._meta.ifaces) ? this._meta.ifaces : [];
-		if (ifaces.length && ifaces.indexOf(this._selectedIface) === -1) {
-			this._selectedIface = this._meta.default_wan || ifaces[0];
+		if (ifaces.length && (!this._selectedIface || ifaces.indexOf(this._selectedIface) === -1)) {
+			this._selectedIface = (this._meta.default_wan && ifaces.indexOf(this._meta.default_wan) !== -1)
+				? this._meta.default_wan : ifaces[0];
 		}
 	},
 

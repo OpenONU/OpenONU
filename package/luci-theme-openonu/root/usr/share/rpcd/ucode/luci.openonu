@@ -6,13 +6,13 @@
 // across Airoha AN758x, Realtek RTL9617C, and ZTE ZX27913x platforms.
 'use strict';
 
-import { glob, readfile, realpath } from 'fs';
+import { basename, glob, readfile, realpath } from 'fs';
 import * as uloop from 'uloop';
 import { connect } from 'ubus';
 
 const STEP = 2000;
 const SLOTS = 120;
-const MAX_IFACES = 10;
+const MAX_IFACES = 24;
 
 let ring = [];
 let seq = 0;
@@ -21,6 +21,8 @@ let prev_ts = 0;
 let prev_cpu = null;
 let prev_net = {};
 let wan_dev = null;
+let wan_l2 = null;
+let wan_l3 = null;
 let wan_tick = 0;
 let latest_meta = {};
 
@@ -50,17 +52,55 @@ function round1(val) {
 	return int(val * 10 + (val >= 0 ? 0.5 : -0.5)) / 10;
 }
 
+// Resolve a single-lower VLAN/macvlan WAN device (e.g. pon0.41 -> pon0, eth1.41 -> eth1)
+// down to its dedicated physical carrier so hardware-offloaded (PPE/PE/NPPT) traffic
+// is always reflected in /proc/net/dev MIB counters, while never collapsing multi-port
+// bridges (br-lan) or shared DSA CPU conduits (eth0 carrying upper_lan*).
+function resolve_hw_carrier(dev) {
+	let cur = dev;
+	for (let hop = 0; hop < 3 && cur; hop++) {
+		const lowers = glob(`/sys/class/net/${cur}/lower_*`) ?? [];
+		if (length(lowers) != 1)
+			break;
+		const base = basename(lowers[0]);
+		if (!base || substr(base, 0, 6) != 'lower_')
+			break;
+		const parent = substr(base, 6);
+		if (!parent || parent == 'lo' || parent == cur)
+			break;
+
+		// Stop if parent is a shared DSA conduit carrying LAN switch ports.
+		let shared_conduit = false;
+		for (let u in (glob(`/sys/class/net/${parent}/upper_*`) ?? [])) {
+			const ub = basename(u);
+			if (ub && substr(ub, 0, 9) == 'upper_lan') {
+				shared_conduit = true;
+				break;
+			}
+		}
+		if (shared_conduit)
+			break;
+		cur = parent;
+	}
+	return cur;
+}
+
 // Discover active default-route WAN interface (prefers IPv4, lowest metric).
+// Tracks L2 carrier, L3 tunnel (e.g. pppoe-wan), and dedicated physical carrier (e.g. pon0).
 function select_wan_device(interfaces) {
 	let best = null;
 	for (let iface in interfaces) {
 		if (!iface.up)
 			continue;
-		let name = iface.l3_device || iface.device;
-		if (!name || name == 'lo' || substr(name, 0, 1) == '@')
-			name = iface.device;
-		if (!name || name == 'lo' || substr(name, 0, 1) == '@')
+		let l2 = iface.device;
+		if (!l2 || l2 == 'lo' || substr(l2, 0, 1) == '@')
+			l2 = iface.l3_device;
+		if (!l2 || l2 == 'lo' || substr(l2, 0, 1) == '@')
 			continue;
+
+		let l3 = iface.l3_device;
+		if (!l3 || l3 == 'lo' || substr(l3, 0, 1) == '@')
+			l3 = l2;
 
 		for (let route in iface.route ?? []) {
 			if (+route.mask != 0)
@@ -74,11 +114,17 @@ function select_wan_device(interfaces) {
 			const metric = +(route.metric ?? iface.metric ?? 0);
 			if (!best || family < best.family ||
 			    (family == best.family && metric < best.metric) ||
-			    (family == best.family && metric == best.metric && name < best.device))
-				best = { device: name, family, metric };
+			    (family == best.family && metric == best.metric && l2 < best.l2))
+				best = { l2, l3, family, metric };
 		}
 	}
-	return best ? best.device : null;
+	if (!best)
+		return null;
+	return {
+		hw: resolve_hw_carrier(best.l2),
+		l2: best.l2,
+		l3: best.l3
+	};
 }
 
 function refresh_wan_device() {
@@ -87,7 +133,10 @@ function refresh_wan_device() {
 			bus = connect();
 		const dump = bus ? bus.call('network.interface', 'dump') : null;
 		if (type(dump?.interface) == 'array') {
-			wan_dev = select_wan_device(dump.interface);
+			const w = select_wan_device(dump.interface);
+			wan_dev = w ? w.hw : null;
+			wan_l2 = w ? w.l2 : null;
+			wan_l3 = w ? w.l3 : null;
 			return;
 		}
 	}
@@ -95,25 +144,28 @@ function refresh_wan_device() {
 		// Fall through to interface heuristics
 	}
 	wan_dev = null;
+	wan_l2 = null;
+	wan_l3 = null;
 }
 
 function is_ignored_iface(name) {
 	return (
 		!name ||
 		name == 'lo' ||
-		match(name, /^(ifb|sit|gre|gretap|ip6tnl|ip6gre|teql|miireg|erspan|dummy)/)
+		match(name, /^(ifb|sit|gre|gretap|ip6tnl|ip6gre|teql|miireg|erspan|dummy|veth)/)
 	);
 }
 
 function iface_rank(name) {
 	if (wan_dev && name == wan_dev) return 0;
-	if (match(name, /^(pppoe-|wan)/)) return 1;
-	if (name == 'pon0' || match(name, /^pon0\./)) return 2;
-	if (name == 'br-lan') return 3;
-	if (match(name, /^(eth|lan)/)) return 4;
-	if (match(name, /^(phy|wlan|ra|rai|apcli)/)) return 5;
-	if (match(name, /^(wg|tailscale|tun|utun)/)) return 6;
-	return 7;
+	if ((wan_l3 && name == wan_l3) || (wan_l2 && name == wan_l2)) return 1;
+	if (name == 'pon0') return 2;
+	if (match(name, /^(pon0\.|pppoe-|wan)/)) return 3;
+	if (name == 'br-lan') return 4;
+	if (match(name, /^(lan|eth)/)) return 5;
+	if (match(name, /^(phy|wlan|ra|rai|apcli)/)) return 6;
+	if (match(name, /^(wg|tailscale|tun|utun|npu_tun|usb|wwan)/)) return 7;
+	return 8;
 }
 
 function read_cpu_pct() {
@@ -256,7 +308,7 @@ function read_cpufreq() {
 	// Fallback: /proc/cpuinfo (cpu MHz)
 	if (cur_khz == null) {
 		const ci = readfile('/proc/cpuinfo', 4096) ?? '';
-		const m = match(ci, /cpu MHz\s*:\s*([0-9]+(?:\.[0-9]+)?)/i);
+		const m = match(ci, /cpu MHz\s*:\s*([0-9]+(\.[0-9]+)?)/i);
 		if (m)
 			cur_khz = int(+m[1] * 1000);
 	}
@@ -314,7 +366,8 @@ function read_net_rates(now, dt_sec) {
 		const t = trim(line);
 		if (!t)
 			continue;
-		const parts = split(t, /[:\s]+/);
+		// POSIX ERE: never put \s inside [...], where it matches literal 's'.
+		const parts = split(t, /[: \t]+/);
 		if (length(parts) < 10)
 			continue;
 		const dev = parts[0];
@@ -324,8 +377,9 @@ function read_net_rates(now, dt_sec) {
 		const rx = +parts[1];
 		const tx = +parts[9];
 		const oper = read_trim(`/sys/class/net/${dev}/operstate`, 16);
-		const is_wan = (wan_dev && dev == wan_dev);
-		if (!is_wan && oper != 'up' && oper != 'unknown' && dev != 'br-lan' && dev != 'pon0')
+		const is_wan = (wan_dev && dev == wan_dev) || (wan_l2 && dev == wan_l2) || (wan_l3 && dev == wan_l3);
+		if (!is_wan && oper != 'up' && oper != 'unknown' && oper != 'dormant' &&
+		    dev != 'br-lan' && dev != 'pon0' && !match(dev, /^(pon0\.|pppoe-|wan)/))
 			continue;
 
 		const ifidx = read_int(`/sys/class/net/${dev}/ifindex`) ?? 0;
@@ -383,8 +437,12 @@ function sample() {
 	const net = read_net_rates(ts, dt_sec);
 	const ct = read_conntrack();
 
+	const def_wan = (wan_dev && index(net.ifaces, wan_dev) >= 0)
+		? wan_dev
+		: (length(net.ifaces) > 0 ? net.ifaces[0] : 'br-lan');
+
 	latest_meta = {
-		default_wan: wan_dev || (length(net.ifaces) > 0 ? net.ifaces[0] : 'br-lan'),
+		default_wan: def_wan,
 		ifaces: net.ifaces,
 		cpu_min_mhz: freq.min_mhz,
 		cpu_max_mhz: freq.max_mhz,
