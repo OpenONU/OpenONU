@@ -115,7 +115,7 @@ static void rtl_epon_csr_reset(struct rtl9617c_pon *pon)
 	msleep(100);
 	rtl_pon_update(pon->epon_control, reset | GENMASK(18, 16), reset | (3 << 16));
 	msleep(100);
-	rtl_pon_ctrl_update(pon, 0x3ff, 0x30f);
+	rtl_pon_ctrl_update(pon, RTL_PON_CTRL_MASK, 0x30f);
 	msleep(100);
 }
 
@@ -168,8 +168,8 @@ int rtl_pon_epon_prepare_locked(struct rtl9617c_pon *pon)
 	rtl_pon_update(pon->epon_control, BIT(18), 0);
 	writel(0x5000, pon->mac + PCS_RX);
 	writel(0x03020000, pon->mac + PCS_TX);
-	writel((0x59 << 16) | 0x48, pon->mac + RTT_RX);
-	writel((0x18 << 16) | 0x16, pon->mac + RTT_TX);
+	writel((0x59 << 16) | 0x48, pon->mac + RTT_10G_RX);
+	writel((0x18 << 16) | 0x16, pon->mac + RTT_10G_TX);
 	rtl_pon_update(pon->mac + RX_LOCALTIME, GENMASK(16, 0), 0x10006);
 	/* Normal MPCP-controlled laser bursts, matching aal_epon_mac_init. */
 	rtl_pon_update(pon->mac + EPON_STATIC, BIT(1), 0);
@@ -279,7 +279,7 @@ ssize_t rtl_pon_epon_state(struct rtl9617c_pon *pon, char *buf)
 		readl(pon->mac + TX_1G), readl(pon->mac + PCS_RX), readl(pon->mac + PCS_TX),
 		readl(pon->mac + EPON_FEC_XG), readl(pon->mac + FEC_1G), readl(pon->mac + RX_DROP),
 		readl(pon->mac + MIB_CTRL), readl(pon->mac + MIB_STATUS),
-		readl(pon->mac + RTT_RX), readl(pon->mac + RTT_TX),
+		readl(pon->mac + RTT_10G_RX), readl(pon->mac + RTT_10G_TX),
 		pon->epon_crypto_llids, pon->epon_crypto_error, pon->epon_rx_resets, pon->epon_link_events,
 		pon->epon_tx_action, pon->epon_tx_error);
 }
@@ -292,11 +292,34 @@ static ssize_t llid_count_show(struct device *dev, struct device_attribute *attr
 	return sysfs_emit(buf, "%u\n", pon->llid_count);
 }
 
+static int rtl_epon_cleanup_stale_llids_locked(struct rtl9617c_pon *pon,
+					       unsigned int value, u32 stale)
+{
+	unsigned int channel;
+	int ret;
+
+	if (!stale || !rtl_pon_epon_mac_ready(pon))
+		return 0;
+	pon->epon_llid_cleanup_error = 0;
+	for (channel = value; channel < 32; channel++) {
+		if (!(stale & BIT(channel)))
+			continue;
+		ret = rtl_mpcp_remove_mac(pon, channel);
+		if (ret) {
+			pon->epon_llid_cleanup_error = ret;
+			return ret;
+		}
+		pon->epon_llid_cleanup &= ~BIT(channel);
+	}
+	return 0;
+}
+
 static ssize_t llid_count_store(struct device *dev, struct device_attribute *attr,
 			       const char *buf, size_t count)
 {
 	struct rtl9617c_pon *pon = dev_get_drvdata(dev);
 	unsigned int value;
+	u32 keep, stale;
 	int ret = kstrtouint(buf, 0, &value);
 	if (ret)
 		return ret;
@@ -305,20 +328,31 @@ static ssize_t llid_count_store(struct device *dev, struct device_attribute *att
 	mutex_lock(&pon->control_lock);
 	mutex_lock(&pon->lock);
 	if (!rtl_pon_mode_is_epon(pon->mode)) {
-		mutex_unlock(&pon->lock);
-		mutex_unlock(&pon->control_lock);
-		return -EOPNOTSUPP;
+		ret = -EOPNOTSUPP;
+		goto out_unlock;
 	}
 	if (pon->mpcp_enabled) {
-		mutex_unlock(&pon->lock);
-		mutex_unlock(&pon->control_lock);
-		return -EBUSY;
+		ret = -EBUSY;
+		goto out_unlock;
 	}
+	keep = value == 32 ? ~0U : (u32)GENMASK(value - 1, 0);
+	stale = (pon->epon_llid_cleanup | pon->registered) & ~keep;
+	ret = rtl_epon_cleanup_stale_llids_locked(pon, value, stale);
+	if (ret)
+		goto out_unlock;
 	mutex_unlock(&pon->lock);
 	ret = rtl_pon_oam_resize(pon, value);
 	mutex_lock(&pon->lock);
-	if (!ret)
-		pon->llid_count = value;
+	if (!ret) {
+		pon->puc_configured = false;
+		pon->epon_llid_cleanup &= keep;
+		pon->registered &= keep;
+		pon->waiting &= keep;
+		pon->epon_holdover_pending &= keep;
+		pon->epon_holdover_active &= keep;
+		WRITE_ONCE(pon->llid_count, value);
+	}
+out_unlock:
 	mutex_unlock(&pon->lock);
 	mutex_unlock(&pon->control_lock);
 	return ret ? ret : count;
@@ -354,10 +388,16 @@ static ssize_t llid_table_store(struct device *dev, struct device_attribute *att
 		return -EINVAL;
 	mutex_lock(&pon->control_lock);
 	mutex_lock(&pon->lock);
-	ret = rtl_pon_mode_is_epon(pon->mode) ?
-		rtl_pon_llid_update(pon, add, index, mac, llid, multicast) : -EOPNOTSUPP;
-	if (!ret)
-		ret = rtl_pon_pdc_refresh(pon);
+	if (!rtl_pon_mode_is_epon(pon->mode)) {
+		ret = -EOPNOTSUPP;
+	} else if (!pon->mac_prepared || !rtl_pon_epon_mac_ready(pon)) {
+		ret = -EAGAIN;
+	} else {
+		ret = rtl_pon_llid_update(pon, add, index, mac, llid,
+					  multicast);
+		if (!ret)
+			ret = rtl_pon_pdc_refresh(pon);
+	}
 	mutex_unlock(&pon->lock);
 	mutex_unlock(&pon->control_lock);
 	return ret ? ret : count;

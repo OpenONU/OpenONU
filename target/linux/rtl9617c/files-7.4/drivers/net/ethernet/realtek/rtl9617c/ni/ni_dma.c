@@ -11,6 +11,7 @@
 #include <linux/unaligned.h>
 
 #include "ni.h"
+#include "ni_ext.h"
 #include "rtl9617c-wifi-format.h"
 
 #define DMA_CTRL			0x000
@@ -33,12 +34,12 @@
 #define DMA_LSO_PARA_WORD0		0x048
 #define DMA_LSO_PARA_WORD1		0x04c
 #define DMA_LSO_DEBUG0			0x050
-#define DMA_LSO_DEBUG0_FSM_MASK		GENMASK(7, 4)
+#define DMA_LSO_DEBUG0_FSM_MASK		GENMASK(6, 4)
 #define DMA_LSO_DEBUG0_FSM_STUCK	5U
 #define DMA_LSO_DEBUG1			0x054
 #define DMA_LSO_DEBUG2			0x058
-#define DMA_GLB_ACE_MIRROR		0x0c8
-#define DMA_GLB_ACE_MIRROR_INIT		2U
+#define DMA_GLB_CCI_MAP			0x0c8
+#define DMA_GLB_CCI_MAP_INIT		2U
 #define DMA_VP_COUNT			12U
 #define DMA_VP(n)			(0x100 + (n) * 0xa0)
 #define DMA_VP_ENABLE			0x00
@@ -57,7 +58,7 @@
 #define DMA_VP_MISC_IRQ_TX		BIT(0)
 #define DMA_VP_HEADER_A			0x78
 #define DMA_VP_HEADER_A_LDPID		GENMASK(8, 3)
-#define DMA_VP_HEADER_A_INIT		BIT(9)
+#define DMA_VP_HEADER_A_FEBYPASS	BIT(9)
 #define DMA_SS_CTRL			0x900
 #define DMA_SS_CTRL_EN			BIT(31)
 #define DMA_AXI_CONFIG			0xd80
@@ -65,7 +66,7 @@
 #define DMA_AXI_CONFIG_INIT		0x7aff
 #define DMA_AFT_CTRL			0xf00
 #define DMA_AFT_CTRL_RESET		BIT(31)
-#define DMA_AFT_CTRL_LIMIT_MASK		GENMASK(15, 4)
+#define DMA_AFT_CTRL_LIMIT_MASK		GENMASK(17, 4)
 #define DMA_AFT_CTRL_LIMIT		64
 #define DMA_AFT_CTRL_INIT		(FIELD_PREP(DMA_AFT_CTRL_LIMIT_MASK, \
 						    DMA_AFT_CTRL_LIMIT) | \
@@ -74,8 +75,10 @@
 #define DMA_AXI_REO_STRIDE		0x80U
 #define DMA_AXI_REO_ORIG_ID		15U
 
-#define DMA_DESC_CTRL			0x61000002
+#define DMA_DESC_CTRL			0x61000000
 #define DMA_DESC_CTRL_OAM		0x61000000
+#define DMA_DESC_ACE_LOW		0x02U
+#define DMA_DESC_ACE_HIGH		0x03U
 #define DMA_DESC_LEN_SHIFT		8
 #define DMA_MIN_FRAME			60U
 
@@ -148,20 +151,20 @@ static const struct kernel_param_ops rtl_ni_offload_param_ops = {
 	.get = param_get_bool,
 };
 
-bool rtl_ni_tx_csum;
+bool rtl_ni_tx_csum = true;
 module_param_cb(tx_csum, &rtl_ni_offload_param_ops, &rtl_ni_tx_csum, 0644);
 MODULE_PARM_DESC(tx_csum,
-		 "Advertise and use TX TCP/UDP checksum offload (default 0)");
+		 "Advertise and use TX TCP/UDP checksum offload (default 1)");
 
-bool rtl_ni_tso;
+bool rtl_ni_tso = true;
 module_param_cb(tso, &rtl_ni_offload_param_ops, &rtl_ni_tso, 0644);
 MODULE_PARM_DESC(tso,
-		 "Advertise and use IPv4/TCP segmentation offload (default 0)");
+		 "Advertise and use IPv4/TCP segmentation offload (default 1)");
 
-bool rtl_ni_tso_v6;
+bool rtl_ni_tso_v6 = true;
 module_param_cb(tso_v6, &rtl_ni_offload_param_ops, &rtl_ni_tso_v6, 0644);
 MODULE_PARM_DESC(tso_v6,
-		 "Also allow IPv6/TCP segmentation offload (default 0)");
+		 "Also allow IPv6/TCP segmentation offload (default 1)");
 
 /*
  * Multi-descriptor TX SG is disabled by default: on Taurus RTL9617C silicon,
@@ -179,6 +182,78 @@ bool rtl_ni_tx_multivp = true;
 module_param_cb(tx_multivp, &rtl_ni_offload_param_ops, &rtl_ni_tx_multivp, 0644);
 MODULE_PARM_DESC(tx_multivp,
 		 "Use 4 per-CPU DMA LSO virtual ports {8,1,2,3} for TX (default 1)");
+
+/*
+ * Taurus DSU ACE coherency split between L3QM RX and DMA_LSO TX:
+ * - L3QM RX (ace_rx, default 1) uses its dedicated AXIM2 master and is proven
+ *   bit-exact and deadlock-free alongside WFO PE0/PE1, saving ~14% RX softirq.
+ * - DMA_LSO TX (ace_tx, default 0) shares the DMA_LSO engine and AXI path with
+ *   WFO PE0 uplink VPs 9/10 (non-ACE Pattern 0); skipping DC CVAC on CPU VPs
+ *   (ACE Pattern 1) triggers a silent 4-core hard lockup (<1s on 5G upload),
+ *   even with tx_multivp=0 or minimal DMA_AXI_CONFIG outtrans. With 64 KiB TSO
+ *   amortization, explicit TX dma_sync_single_for_device() keeps full 2.5G
+ *   line rate safely.
+ */
+bool rtl_ni_ace_rx = true;
+module_param_named(ace_rx, rtl_ni_ace_rx, bool, 0644);
+MODULE_PARM_DESC(ace_rx,
+		 "Skip CPU cache sync on Taurus DSU ACE L3QM RX rings (default 1)");
+
+bool rtl_ni_ace_tx;
+module_param_named(ace_tx, rtl_ni_ace_tx, bool, 0644);
+MODULE_PARM_DESC(ace_tx,
+		 "Skip CPU cache sync on Taurus DSU ACE DMA_LSO TX rings (default 0; unsafe with WFO)");
+
+static int rtl_ni_ace_coherent_set(const char *val,
+				   const struct kernel_param *kp)
+{
+	bool en = false;
+	struct kernel_param tmp = { .arg = &en };
+	int ret = param_set_bool(val, &tmp);
+
+	if (!ret) {
+		WRITE_ONCE(rtl_ni_ace_rx, en);
+		WRITE_ONCE(rtl_ni_ace_tx, en);
+	}
+	return ret;
+}
+
+static int rtl_ni_ace_coherent_get(char *buffer,
+				   const struct kernel_param *kp)
+{
+	bool both = READ_ONCE(rtl_ni_ace_rx) && READ_ONCE(rtl_ni_ace_tx);
+	struct kernel_param tmp = { .arg = &both };
+
+	return param_get_bool(buffer, &tmp);
+}
+
+static const struct kernel_param_ops rtl_ni_ace_coherent_ops = {
+	.set = rtl_ni_ace_coherent_set,
+	.get = rtl_ni_ace_coherent_get,
+};
+module_param_cb(ace_coherent, &rtl_ni_ace_coherent_ops, NULL, 0644);
+MODULE_PARM_DESC(ace_coherent,
+		 "Legacy toggle setting both ace_rx and ace_tx (default ace_rx=1, ace_tx=0)");
+
+static int rtl_ni_tx_deepq_param_set(const char *val,
+				     const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (!ret)
+		rtl_ni_ports_deepq_apply();
+	return ret;
+}
+
+static const struct kernel_param_ops rtl_ni_tx_deepq_param_ops = {
+	.set = rtl_ni_tx_deepq_param_set,
+	.get = param_get_bool,
+};
+
+bool rtl_ni_tx_deepq = true;
+module_param_cb(tx_deepq, &rtl_ni_tx_deepq_param_ops, &rtl_ni_tx_deepq, 0644);
+MODULE_PARM_DESC(tx_deepq,
+		 "Route CPU LAN TX through L3QM LAN DeepQ (default 1)");
 
 /* BEGIN rtl-ni-tx-hdr (tests/tx-dma-layout.py extracts this region verbatim) */
 
@@ -318,10 +393,33 @@ void rtl_ni_tx_hdr_write(u8 *buf, const struct rtl_ni_tx_hdr *hdr,
  *  - Desc 1..N-1 (middle segs):   sof=0, eof=0, hp0=0 -> 0x00000002 | (len<<8)
  *  - Desc N (last segment):       sof=0, eof=1, hp0=0 -> 0x20000002 | (len<<8)
  */
+static inline u32 rtl_ni_dma_ace_flag(dma_addr_t addr, bool oam)
+{
+	if (oam)
+		return 0;
+	return (addr & BIT_ULL(31)) ? DMA_DESC_ACE_HIGH : DMA_DESC_ACE_LOW;
+}
+
 u32 rtl_ni_dma_desc_ctrl(unsigned int seg_len, bool sof, bool eof, bool hp0,
 			 bool oam)
 {
-	u32 ctrl = (oam ? 0U : 2U) | ((seg_len & 0xffffU) << 8);
+	u32 ctrl = rtl_ni_dma_ace_flag(0, oam) |
+		   ((seg_len & 0xffffU) << 8);
+
+	if (sof)
+		ctrl |= BIT(30);
+	if (eof)
+		ctrl |= BIT(29);
+	if (hp0)
+		ctrl |= BIT(24);
+	return ctrl;
+}
+
+static u32 rtl_ni_dma_desc_ctrl_addr(unsigned int seg_len, dma_addr_t addr,
+				    bool sof, bool eof, bool hp0, bool oam)
+{
+	u32 ctrl = rtl_ni_dma_ace_flag(addr, oam) |
+		   ((seg_len & 0xffffU) << 8);
 
 	if (sof)
 		ctrl |= BIT(30);
@@ -702,6 +800,11 @@ int rtl_ni_tx_offload_prepare_sg(const u8 *head, unsigned int head_len,
 
 /* END rtl-ni-tx-hdr */
 
+unsigned int rtl_ni_dma_tx_needed(void)
+{
+	return READ_ONCE(rtl_ni_tx_sg) ? MAX_SKB_FRAGS + 3 : 1;
+}
+
 static void __iomem *rtl_ni_dma_vp(struct rtl_ni_dma *dma,
 				   const struct rtl_ni_dma_ring *ring)
 {
@@ -723,19 +826,32 @@ static void rtl_ni_tx_slot_unmap(struct device *dev, struct rtl_ni_tx_slot *slot
 	}
 }
 
+static void rtl_ni_dma_slot_release(struct rtl_ni_dma *dma,
+				    struct rtl_ni_dma_ring *ring,
+				    struct rtl_ni_tx_slot *slot)
+{
+	if (slot->map_type == RTL_NI_TX_MAP_TSO) {
+		ring->tso_in_flight--;
+		slot->map_type = RTL_NI_TX_MAP_NONE;
+	} else if (slot->map_type != RTL_NI_TX_MAP_NONE) {
+		ring->zc_in_flight--;
+	}
+	if (slot->skb)
+		ring->zc_skbs--;
+	rtl_ni_tx_slot_unmap(dma->dev, slot);
+}
+
 static void rtl_ni_dma_ring_drain(struct rtl_ni_dma *dma,
 				  struct rtl_ni_dma_ring *ring)
 {
 	while (ring->tail != ring->head) {
 		struct rtl_ni_tx_slot *slot = &ring->slots[ring->tail];
 
-		if (slot->map_type != RTL_NI_TX_MAP_NONE)
-			ring->zc_in_flight--;
-		if (slot->skb)
-			ring->zc_skbs--;
-		rtl_ni_tx_slot_unmap(dma->dev, slot);
+		rtl_ni_dma_slot_release(dma, ring, slot);
 		ring->tail = (ring->tail + 1) & RTL_NI_DMA_MASK;
 	}
+	ring->tso_head = 0;
+	ring->tso_in_flight = 0;
 	ring->zc_in_flight = 0;
 	ring->zc_skbs = 0;
 	ring->last_hw = 0;
@@ -831,13 +947,45 @@ void rtl_ni_dma_dump_debug(struct rtl_ni_dma *dma)
 			     (RTL_NI_WIFI_UPLINK_ENTRIES - 1));
 }
 
+static void rtl_ni_dma_free_bufs(void *data)
+{
+	struct rtl_ni_dma *dma = data;
+	unsigned int i, j;
+
+	for (i = 0; i < RTL_NI_TX_RINGS; i++) {
+		struct rtl_ni_dma_ring *ring = &dma->rings[i];
+
+		if (ring->bufs) {
+			dma_free_noncoherent(dma->dev, DMA_BUF_RING_SIZE,
+					     ring->bufs, ring->bufs_dma,
+					     DMA_TO_DEVICE);
+			ring->bufs = NULL;
+			ring->bufs_dma = 0;
+		}
+		for (j = 0; j < RTL_NI_TSO_SLOTS; j++) {
+			if (!ring->tso_bufs[j])
+				continue;
+			dma_free_noncoherent(dma->dev, RTL_NI_TSO_BUF_SIZE,
+					     ring->tso_bufs[j],
+					     ring->tso_dma[j], DMA_TO_DEVICE);
+			ring->tso_bufs[j] = NULL;
+			ring->tso_dma[j] = 0;
+		}
+	}
+}
+
 int rtl_ni_dma_alloc(struct rtl9617c_ni *ni)
 {
 	struct rtl_ni_dma *dma = &ni->dma;
-	unsigned int i;
+	unsigned int i, j;
+	int ret;
 
 	dma->dev = ni->dev;
 	dma->num_rings = RTL_NI_TX_RINGS;
+
+	ret = devm_add_action_or_reset(ni->dev, rtl_ni_dma_free_bufs, dma);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < RTL_NI_TX_RINGS; i++) {
 		struct rtl_ni_dma_ring *ring = &dma->rings[i];
@@ -850,8 +998,15 @@ int rtl_ni_dma_alloc(struct rtl9617c_ni *ni)
 						 &ring->desc_dma, GFP_KERNEL);
 		ring->hdrs = dmam_alloc_coherent(ni->dev, DMA_HDR_RING_SIZE,
 						 &ring->hdrs_dma, GFP_KERNEL);
-		ring->bufs = dmam_alloc_coherent(ni->dev, DMA_BUF_RING_SIZE,
-						 &ring->bufs_dma, GFP_KERNEL);
+		/*
+		 * Allocate TX bounce and single-descriptor TSO buffers as
+		 * cacheable non-coherent RAM rather than uncached MT_NORMAL_NC
+		 * coherent memory, and explicitly flush each active payload
+		 * range with dma_sync_single_for_device() before doorbell.
+		 */
+		ring->bufs = dma_alloc_noncoherent(ni->dev, DMA_BUF_RING_SIZE,
+						   &ring->bufs_dma,
+						   DMA_TO_DEVICE, GFP_KERNEL);
 		ring->slots = devm_kcalloc(ni->dev, RTL_NI_DMA_ENTRIES,
 					   sizeof(*ring->slots), GFP_KERNEL);
 		if (!ring->desc || !ring->hdrs || !ring->bufs || !ring->slots ||
@@ -859,6 +1014,18 @@ int rtl_ni_dma_alloc(struct rtl9617c_ni *ni)
 		    upper_32_bits(ring->hdrs_dma) ||
 		    upper_32_bits(ring->bufs_dma))
 			return -ENOMEM;
+
+		for (j = 0; j < RTL_NI_TSO_SLOTS; j++) {
+			ring->tso_bufs[j] =
+				dma_alloc_noncoherent(ni->dev,
+						      RTL_NI_TSO_BUF_SIZE,
+						      &ring->tso_dma[j],
+						      DMA_TO_DEVICE,
+						      GFP_KERNEL);
+			if (!ring->tso_bufs[j] ||
+			    upper_32_bits(ring->tso_dma[j]))
+				return -ENOMEM;
+		}
 	}
 	return 0;
 }
@@ -880,6 +1047,8 @@ static int rtl_ni_dma_ring_start(struct rtl_ni_dma *dma,
 	memset(ring->slots, 0, RTL_NI_DMA_ENTRIES * sizeof(*ring->slots));
 	ring->head = 0;
 	ring->tail = 0;
+	ring->tso_head = 0;
+	ring->tso_in_flight = 0;
 	ring->zc_in_flight = 0;
 	ring->zc_skbs = 0;
 	ring->last_hw = 0;
@@ -899,7 +1068,7 @@ static int rtl_ni_dma_ring_start(struct rtl_ni_dma *dma,
 	if (ret)
 		return ret;
 	writel(FIELD_PREP(DMA_VP_HEADER_A_LDPID, RTL_NI_CPU_PORT) |
-	       DMA_VP_HEADER_A_INIT, vp + DMA_VP_HEADER_A);
+	       DMA_VP_HEADER_A_FEBYPASS, vp + DMA_VP_HEADER_A);
 	writel(DMA_VP_ENABLE_ALL, vp + DMA_VP_ENABLE);
 	return 0;
 }
@@ -930,9 +1099,9 @@ int rtl_ni_dma_start(struct rtl_ni_dma *dma)
 	writel(DMA_AXI_USER_PATTERN1_INIT, base + DMA_AXI_USER_PATTERN1);
 	writel(DMA_AXI_USER_PATTERN1_INIT, base + DMA_AXI_USER_PATTERN2);
 	writel(DMA_AXI_USER_PATTERN1_INIT, base + DMA_AXI_USER_PATTERN3);
-	val = readl(base + DMA_GLB_ACE_MIRROR);
-	writel((val & ~0xffU) | DMA_GLB_ACE_MIRROR_INIT,
-	       base + DMA_GLB_ACE_MIRROR);
+	val = readl(base + DMA_GLB_CCI_MAP);
+	writel((val & ~0xffU) | DMA_GLB_CCI_MAP_INIT,
+	       base + DMA_GLB_CCI_MAP);
 	val = readl(base + DMA_AXI_CONFIG);
 	writel((val & ~DMA_AXI_CONFIG_MASK) | DMA_AXI_CONFIG_INIT,
 	       base + DMA_AXI_CONFIG);
@@ -981,19 +1150,47 @@ void rtl_ni_dma_stop(struct rtl_ni_dma *dma)
 		rtl_ni_dma_ring_drain(dma, &dma->rings[i]);
 }
 
+static int rtl_ni_dma_sg_end(const struct rtl_ni_dma_ring *ring,
+			     unsigned int idx)
+{
+	unsigned int scan;
+
+	if ((ring->slots[idx].map_type != RTL_NI_TX_MAP_SINGLE &&
+	     ring->slots[idx].map_type != RTL_NI_TX_MAP_PAGE) ||
+	    ring->slots[idx].skb)
+		return (int)idx;
+
+	scan = idx;
+	do {
+		scan = (scan + 1) & RTL_NI_DMA_MASK;
+		if (scan == ring->head)
+			return -1;
+	} while (!ring->slots[scan].skb);
+	return (int)scan;
+}
+
 static void rtl_ni_dma_ring_reclaim_hw(struct rtl_ni_dma *dma,
 				       struct rtl_ni_dma_ring *ring,
 				       unsigned int hw, unsigned int guard)
 {
 	while (((hw - ring->tail) & RTL_NI_DMA_MASK) > guard) {
-		struct rtl_ni_tx_slot *slot = &ring->slots[ring->tail];
+		unsigned int idx = ring->tail;
+		int end = rtl_ni_dma_sg_end(ring, idx);
+		unsigned int span, avail;
 
-		if (slot->map_type != RTL_NI_TX_MAP_NONE)
-			ring->zc_in_flight--;
-		if (slot->skb)
-			ring->zc_skbs--;
-		rtl_ni_tx_slot_unmap(dma->dev, slot);
-		ring->tail = (ring->tail + 1) & RTL_NI_DMA_MASK;
+		if (end < 0)
+			break;
+		span = (((unsigned int)end - idx) & RTL_NI_DMA_MASK) + 1;
+		avail = ((hw - ring->tail) & RTL_NI_DMA_MASK) - guard;
+		if (span > avail)
+			break;
+		for (;;) {
+			rtl_ni_dma_slot_release(dma, ring, &ring->slots[idx]);
+			if (idx == (unsigned int)end)
+				break;
+			idx = (idx + 1) & RTL_NI_DMA_MASK;
+		}
+		ring->tail = ((unsigned int)end + 1) & RTL_NI_DMA_MASK;
 	}
 }
 
@@ -1056,6 +1253,25 @@ bool rtl_ni_dma_ring_avail(const struct rtl_ni_dma_ring *ring,
 	return free >= needed + RTL_NI_DMA_GUARD;
 }
 
+static void rtl_ni_dma_write_desc(struct rtl_ni_dma_ring *ring, unsigned int idx,
+				  dma_addr_t addr, unsigned int len, bool sof,
+				  bool eof, bool hp0)
+{
+	ring->desc[idx].addr = cpu_to_le32(lower_32_bits(addr));
+	ring->desc[idx].ctrl =
+		cpu_to_le32(rtl_ni_dma_desc_ctrl_addr(len, addr, sof, eof, hp0,
+						      false));
+}
+
+static void rtl_ni_dma_clear_slot(struct rtl_ni_dma_ring *ring,
+				  unsigned int idx)
+{
+	ring->slots[idx].skb = NULL;
+	ring->slots[idx].dma = 0;
+	ring->slots[idx].len = 0;
+	ring->slots[idx].map_type = RTL_NI_TX_MAP_NONE;
+}
+
 static int rtl_ni_dma_ring_xmit_sg(struct rtl_ni_dma *dma,
 				   struct rtl_ni_dma_ring *ring,
 				   struct sk_buff *skb,
@@ -1080,10 +1296,11 @@ static int rtl_ni_dma_ring_xmit_sg(struct rtl_ni_dma *dma,
 		dma_addr_t addr = dma_map_single(dma->dev, skb->data, head_len,
 						 DMA_TO_DEVICE);
 
-		if (dma_mapping_error(dma->dev, addr) || upper_32_bits(addr)) {
-			if (!dma_mapping_error(dma->dev, addr))
-				dma_unmap_single(dma->dev, addr, head_len,
-						 DMA_TO_DEVICE);
+		if (dma_mapping_error(dma->dev, addr))
+			return -EFAULT;
+		if (upper_32_bits(addr)) {
+			dma_unmap_single(dma->dev, addr, head_len,
+					 DMA_TO_DEVICE);
 			return -EFAULT;
 		}
 		seg_dma[nr_segs] = addr;
@@ -1105,10 +1322,12 @@ static int rtl_ni_dma_ring_xmit_sg(struct rtl_ni_dma *dma,
 			goto err_unmap;
 		}
 		addr = skb_frag_dma_map(dma->dev, frag, 0, flen, DMA_TO_DEVICE);
-		if (dma_mapping_error(dma->dev, addr) || upper_32_bits(addr)) {
-			if (!dma_mapping_error(dma->dev, addr))
-				dma_unmap_page(dma->dev, addr, flen,
-					       DMA_TO_DEVICE);
+		if (dma_mapping_error(dma->dev, addr)) {
+			i = nr_segs;
+			goto err_unmap;
+		}
+		if (upper_32_bits(addr)) {
+			dma_unmap_page(dma->dev, addr, flen, DMA_TO_DEVICE);
 			i = nr_segs;
 			goto err_unmap;
 		}
@@ -1162,15 +1381,10 @@ static int rtl_ni_dma_ring_xmit_sg(struct rtl_ni_dma *dma,
 	rtl_ni_tx_hdr_write(hdr_buf, &hdr, hdr_layout_oem);
 
 	/* Descriptor 0: 16-byte buffer header (SOF | HP0, no EOF). */
-	ring->desc[idx].addr = cpu_to_le32(lower_32_bits(ring->hdrs_dma +
-							 idx * RTL_NI_DMA_HDR_LEN));
-	ring->desc[idx].ctrl = cpu_to_le32(rtl_ni_dma_desc_ctrl(RTL_NI_DMA_HDR_LEN,
-								true, false, true,
-								false));
-	ring->slots[idx].skb = NULL;
-	ring->slots[idx].dma = 0;
-	ring->slots[idx].len = 0;
-	ring->slots[idx].map_type = RTL_NI_TX_MAP_NONE;
+	rtl_ni_dma_write_desc(ring, idx,
+			      ring->hdrs_dma + idx * RTL_NI_DMA_HDR_LEN,
+			      RTL_NI_DMA_HDR_LEN, true, false, true);
+	rtl_ni_dma_clear_slot(ring, idx);
 	idx = (idx + 1) & RTL_NI_DMA_MASK;
 
 	/* Descriptors 1..nr_segs (+ optional 12 B split): EOF on last. */
@@ -1179,25 +1393,17 @@ static int rtl_ni_dma_ring_xmit_sg(struct rtl_ni_dma *dma,
 		struct rtl_ni_tx_slot *slot;
 
 		if ((int)i == split_seg) {
-			ring->desc[idx].addr = cpu_to_le32(lower_32_bits(seg_dma[i]));
-			ring->desc[idx].ctrl = cpu_to_le32(rtl_ni_dma_desc_ctrl(12U,
-										false, false,
-										false, false));
-			ring->slots[idx].skb = NULL;
-			ring->slots[idx].dma = 0;
-			ring->slots[idx].len = 0;
-			ring->slots[idx].map_type = RTL_NI_TX_MAP_NONE;
+			rtl_ni_dma_write_desc(ring, idx, seg_dma[i], 12U,
+					      false, false, false);
+			rtl_ni_dma_clear_slot(ring, idx);
 			idx = (idx + 1) & RTL_NI_DMA_MASK;
 
-			ring->desc[idx].addr = cpu_to_le32(lower_32_bits(seg_dma[i] + 12U));
-			ring->desc[idx].ctrl = cpu_to_le32(rtl_ni_dma_desc_ctrl(seg_len[i] - 12U,
-										false, is_last,
-										false, false));
+			rtl_ni_dma_write_desc(ring, idx, seg_dma[i] + 12U,
+					      seg_len[i] - 12U, false, is_last,
+					      false);
 		} else {
-			ring->desc[idx].addr = cpu_to_le32(lower_32_bits(seg_dma[i]));
-			ring->desc[idx].ctrl = cpu_to_le32(rtl_ni_dma_desc_ctrl(seg_len[i],
-										false, is_last,
-										false, false));
+			rtl_ni_dma_write_desc(ring, idx, seg_dma[i], seg_len[i],
+					      false, is_last, false);
 		}
 		slot = &ring->slots[idx];
 		slot->skb = is_last ? skb : NULL;
@@ -1210,10 +1416,10 @@ static int rtl_ni_dma_ring_xmit_sg(struct rtl_ni_dma *dma,
 	ring->zc_skbs++;
 	ring->idle_drain_armed = false;
 
+	skb_tx_timestamp(skb);
 	dma_wmb();
 	ring->head = idx;
 	writel(ring->head, rtl_ni_dma_vp(dma, ring) + DMA_VP_WRITE);
-	writel(DMA_VP_MISC_IRQ_TX, rtl_ni_dma_vp(dma, ring) + DMA_VP_MISC_IRQ);
 	return 0;
 
 err_unmap:
@@ -1236,34 +1442,31 @@ err_unmap:
  */
 int rtl_ni_dma_prepare_skb(struct sk_buff *skb,
 			   const struct rtl9617c_ni_frame *frame,
-			   unsigned int mtu)
+			   unsigned int mtu, u32 *lso_para0)
 {
 	unsigned int prefix = frame->prefix_length;
-	bool allow_sg = !frame->raw_payload && !prefix &&
+	bool gso = skb_is_gso(skb);
+	bool allow_sg = !frame->raw_payload && !prefix && !frame->oam &&
 			skb->len >= DMA_MIN_FRAME && READ_ONCE(rtl_ni_tx_sg);
-	bool use_sg = allow_sg &&
-		      (skb_is_nonlinear(skb) || skb->len > RTL_NI_TX_COPYBREAK);
 	unsigned int max_len = allow_sg ? RTL_NI_TX_GSO_MAX_SG :
-					  (RTL_NI_DMA_BUF_SIZE - RTL_NI_DMA_HDR_LEN);
+			       (gso ? rtl_ni_tx_gso_max() :
+				(RTL_NI_DMA_BUF_SIZE - RTL_NI_DMA_HDR_LEN));
 	unsigned int len;
 
+	*lso_para0 = 0;
+
 	if (unlikely(skb_has_frag_list(skb))) {
-		if (skb_is_gso(skb) || skb_linearize(skb))
+		if (gso || skb_linearize(skb))
 			return -EMSGSIZE;
-		use_sg = allow_sg &&
-			 (skb_is_nonlinear(skb) || skb->len > RTL_NI_TX_COPYBREAK);
 	}
 
 	len = frame->raw_payload ? skb->len : max(skb->len, DMA_MIN_FRAME);
 	len += prefix;
 	if (len > max_len)
 		return -EMSGSIZE;
-	if (!use_sg && len + RTL_NI_DMA_HDR_LEN > RTL_NI_DMA_BUF_SIZE)
-		return -EMSGSIZE;
 
-	if (unlikely(!frame->raw_payload && !prefix &&
-		     (skb->ip_summed == CHECKSUM_PARTIAL || skb_is_gso(skb)))) {
-		bool gso = skb_is_gso(skb);
+	if (!frame->raw_payload && !prefix &&
+	    (skb->ip_summed == CHECKSUM_PARTIAL || gso)) {
 		const struct rtl_ni_tx_offload req = {
 			.csum = rtl_ni_tx_csum || rtl_ni_tso,
 			.segment = gso,
@@ -1271,23 +1474,20 @@ int rtl_ni_dma_prepare_skb(struct sk_buff *skb,
 			.gso_size = gso ? skb_shinfo(skb)->gso_size : 0,
 			.mtu = mtu,
 		};
-		u32 para0 = 0;
 		int err;
 
-		if (use_sg) {
+		err = rtl_ni_tx_offload_prepare_sg(skb->data, skb_headlen(skb),
+						   len, &req, lso_para0);
+		if (unlikely(err == -EINVAL && skb_is_nonlinear(skb))) {
+			if (skb_linearize(skb))
+				return -EMSGSIZE;
 			err = rtl_ni_tx_offload_prepare_sg(skb->data,
 							   skb_headlen(skb),
-							   skb->len, &req,
-							   &para0);
-		} else {
-			if (skb_is_nonlinear(skb) && skb_linearize(skb))
-				return -EMSGSIZE;
-			err = rtl_ni_tx_offload_encode(skb->data,
-						       skb_headlen(skb),
-						       skb->len, true, NULL,
-						       &req, &para0);
+							   len, &req,
+							   lso_para0);
 		}
 		if (err) {
+			*lso_para0 = 0;
 			if (gso)
 				return -EOPNOTSUPP;
 			if (skb_checksum_help(skb))
@@ -1301,20 +1501,24 @@ int rtl_ni_dma_prepare_skb(struct sk_buff *skb,
 int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 			 struct sk_buff *skb,
 			 const struct rtl9617c_ni_frame *frame,
-			 unsigned int mtu, bool *consumed, bool *used_sg)
+			 unsigned int mtu, u32 lso_para0,
+			 bool *consumed, bool *used_sg)
 {
 	unsigned int prefix = frame->prefix_length;
-	bool allow_sg = !frame->raw_payload && !prefix &&
+	bool gso = skb_is_gso(skb);
+	bool allow_sg = !frame->raw_payload && !prefix && !frame->oam &&
 			skb->len >= DMA_MIN_FRAME && READ_ONCE(rtl_ni_tx_sg);
 	bool use_sg = allow_sg &&
 		      (skb_is_nonlinear(skb) || skb->len > RTL_NI_TX_COPYBREAK ||
 		       ((((ring->head + 1) & 7U) == 7U) &&
-			skb->ip_summed != CHECKSUM_PARTIAL && !skb_is_gso(skb)));
+			skb->ip_summed != CHECKSUM_PARTIAL && !gso));
 	unsigned int max_len = allow_sg ? RTL_NI_TX_GSO_MAX_SG :
-					  (RTL_NI_DMA_BUF_SIZE - RTL_NI_DMA_HDR_LEN);
+			       (gso ? rtl_ni_tx_gso_max() :
+				(RTL_NI_DMA_BUF_SIZE - RTL_NI_DMA_HDR_LEN));
 	struct rtl_ni_tx_hdr hdr;
-	unsigned int len, offset;
-	u32 lso_para0 = 0;
+	unsigned int len, total_len;
+	dma_addr_t buf_dma;
+	bool use_tso;
 	int ret;
 	void *buf;
 
@@ -1328,8 +1532,6 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 	len += prefix;
 	if (len > max_len)
 		return -EMSGSIZE;
-	if (!use_sg && len + RTL_NI_DMA_HDR_LEN > RTL_NI_DMA_BUF_SIZE)
-		return -EMSGSIZE;
 
 	if (use_sg) {
 		unsigned int nr_frags = skb_shinfo(skb)->nr_frags;
@@ -1340,24 +1542,6 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 		if (!rtl_ni_dma_ring_avail(ring, needed))
 			return -ENOSPC;
 
-		if (unlikely(skb->ip_summed == CHECKSUM_PARTIAL ||
-			     skb_is_gso(skb))) {
-			bool gso = skb_is_gso(skb);
-			const struct rtl_ni_tx_offload req = {
-				.csum = rtl_ni_tx_csum || rtl_ni_tso,
-				.segment = gso,
-				.segment_ipv6 = rtl_ni_tso_v6,
-				.gso_size = gso ? skb_shinfo(skb)->gso_size : 0,
-				.mtu = mtu,
-			};
-
-			if (rtl_ni_tx_offload_prepare_sg(skb->data,
-							 skb_headlen(skb),
-							 skb->len, &req,
-							 &lso_para0))
-				return -EOPNOTSUPP;
-		}
-
 		ret = rtl_ni_dma_ring_xmit_sg(dma, ring, skb, frame, mtu,
 					      lso_para0);
 		if (!ret) {
@@ -1367,60 +1551,71 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 		return ret;
 	}
 
-	rtl_ni_dma_ring_reclaim(dma, ring);
-	if (!rtl_ni_dma_ring_avail(ring, 1))
+	total_len = len + RTL_NI_DMA_HDR_LEN;
+	use_tso = total_len > RTL_NI_DMA_BUF_SIZE;
+	if (unlikely(use_tso && total_len > RTL_NI_TSO_BUF_SIZE))
+		return -EMSGSIZE;
+
+	if (!rtl_ni_dma_ring_avail(ring, 1) ||
+	    (use_tso && !rtl_ni_dma_ring_tso_avail(ring)) ||
+	    unlikely(ring->zc_skbs >= 32))
+		rtl_ni_dma_ring_reclaim(dma, ring);
+	if (!rtl_ni_dma_ring_avail(ring, 1) ||
+	    (use_tso && !rtl_ni_dma_ring_tso_avail(ring)))
 		return -ENOSPC;
 
-	offset = ring->head * RTL_NI_DMA_BUF_SIZE;
-	buf = ring->bufs + offset;
-	memset(buf, 0, RTL_NI_DMA_HDR_LEN);
-	if (prefix)
+	if (use_tso) {
+		unsigned int tso_idx = ring->tso_head & RTL_NI_TSO_MASK;
+
+		buf = ring->tso_bufs[tso_idx];
+		buf_dma = ring->tso_dma[tso_idx];
+	} else {
+		unsigned int offset = ring->head * RTL_NI_DMA_BUF_SIZE;
+
+		buf = ring->bufs + offset;
+		buf_dma = ring->bufs_dma + offset;
+	}
+
+	if (unlikely(!hdr_layout_oem))
+		memset(buf, 0, RTL_NI_DMA_HDR_LEN);
+	if (unlikely(prefix))
 		memcpy(buf + RTL_NI_DMA_HDR_LEN, frame->prefix, prefix);
-	skb_copy_bits(skb, 0, buf + RTL_NI_DMA_HDR_LEN + prefix, skb->len);
+	if (!skb_is_nonlinear(skb))
+		memcpy(buf + RTL_NI_DMA_HDR_LEN + prefix, skb->data, skb->len);
+	else
+		skb_copy_bits(skb, 0, buf + RTL_NI_DMA_HDR_LEN + prefix,
+			      skb->len);
 	if (unlikely(len > prefix + skb->len))
 		memset(buf + RTL_NI_DMA_HDR_LEN + prefix + skb->len, 0,
 		       len - prefix - skb->len);
-
-	/*
-	 * Checksum/LSO offload (RE-1 steps S4/S5).  Only frames the stack marks
-	 * CHECKSUM_PARTIAL or GSO are candidates, and only plain Ethernet/ITU
-	 * frames: EPON/OMCI control frames carry a private prefix and are never
-	 * marked for offload.
-	 */
-	if (unlikely(!frame->raw_payload && !prefix &&
-		     (skb->ip_summed == CHECKSUM_PARTIAL || skb_is_gso(skb)))) {
-		bool gso = skb_is_gso(skb);
-		const struct rtl_ni_tx_offload req = {
-			.csum = rtl_ni_tx_csum || rtl_ni_tso,
-			.segment = gso,
-			.segment_ipv6 = rtl_ni_tso_v6,
-			.gso_size = gso ? skb_shinfo(skb)->gso_size : 0,
-			.mtu = mtu,
-		};
-
-		if (rtl_ni_tx_offload_prepare(buf + RTL_NI_DMA_HDR_LEN, len,
-					      &req, &lso_para0))
-			return -EOPNOTSUPP;
-	}
 
 	/* An offloaded frame always carries an authoritative pkt_size. */
 	rtl_ni_tx_hdr_build(&hdr, frame, len, hdr_a_full || lso_para0 != 0);
 	hdr.lso_para0 = lso_para0;
 	rtl_ni_tx_hdr_write(buf, &hdr, hdr_layout_oem);
 
+	if (likely(!READ_ONCE(rtl_ni_ace_tx)) || frame->oam)
+		dma_sync_single_for_device(dma->dev, buf_dma, total_len,
+					   DMA_TO_DEVICE);
+
 	ring->slots[ring->head].skb = NULL;
-	ring->slots[ring->head].map_type = RTL_NI_TX_MAP_NONE;
-	ring->desc[ring->head].addr = cpu_to_le32(lower_32_bits(ring->bufs_dma +
-								offset));
-	ring->desc[ring->head].ctrl = cpu_to_le32((frame->oam ? DMA_DESC_CTRL_OAM :
-						 DMA_DESC_CTRL) |
-						((len + RTL_NI_DMA_HDR_LEN) <<
-						 DMA_DESC_LEN_SHIFT));
+	ring->slots[ring->head].map_type = use_tso ? RTL_NI_TX_MAP_TSO :
+						     RTL_NI_TX_MAP_NONE;
+	if (use_tso) {
+		ring->tso_head++;
+		ring->tso_in_flight++;
+	}
+	ring->desc[ring->head].addr = cpu_to_le32(lower_32_bits(buf_dma));
+	ring->desc[ring->head].ctrl = cpu_to_le32(DMA_DESC_CTRL |
+						  rtl_ni_dma_ace_flag(buf_dma,
+								      frame->oam) |
+						  (total_len <<
+						   DMA_DESC_LEN_SHIFT));
 	ring->idle_drain_armed = false;
+	skb_tx_timestamp(skb);
 	dma_wmb();
 	ring->head = (ring->head + 1) & RTL_NI_DMA_MASK;
 	writel(ring->head, rtl_ni_dma_vp(dma, ring) + DMA_VP_WRITE);
-	writel(DMA_VP_MISC_IRQ_TX, rtl_ni_dma_vp(dma, ring) + DMA_VP_MISC_IRQ);
 	return 0;
 }
 
@@ -1441,7 +1636,8 @@ int rtl_ni_dma_wifi_xmit(struct rtl_ni_dma *dma, struct sk_buff *skb,
 		return -EOPNOTSUPP;
 
 	spin_lock_irqsave(&ring->lock, flags);
-	rtl_ni_dma_ring_reclaim(dma, ring);
+	if (!rtl_ni_dma_ring_avail(ring, 1))
+		rtl_ni_dma_ring_reclaim(dma, ring);
 	if (!rtl_ni_dma_ring_avail(ring, 1)) {
 		spin_unlock_irqrestore(&ring->lock, flags);
 		return -ENOSPC;
@@ -1456,6 +1652,9 @@ int rtl_ni_dma_wifi_xmit(struct rtl_ni_dma *dma, struct sk_buff *skb,
 	if (unlikely(len > skb->len))
 		memset(buf + skb->len, 0, len - skb->len);
 
+	dma_sync_single_for_device(dma->dev, ring->bufs_dma + offset, len,
+				   DMA_TO_DEVICE);
+
 	ring->slots[ring->head].skb = NULL;
 	ring->slots[ring->head].map_type = RTL_NI_TX_MAP_NONE;
 	ring->desc[ring->head].addr = cpu_to_le32(lower_32_bits(ring->bufs_dma +
@@ -1465,7 +1664,6 @@ int rtl_ni_dma_wifi_xmit(struct rtl_ni_dma *dma, struct sk_buff *skb,
 	dma_wmb();
 	ring->head = (ring->head + 1) & RTL_NI_DMA_MASK;
 	writel(ring->head, rtl_ni_dma_vp(dma, ring) + DMA_VP_WRITE);
-	writel(DMA_VP_MISC_IRQ_TX, rtl_ni_dma_vp(dma, ring) + DMA_VP_MISC_IRQ);
 	spin_unlock_irqrestore(&ring->lock, flags);
 
 	dev_consume_skb_any(skb);

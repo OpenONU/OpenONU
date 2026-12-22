@@ -17,17 +17,18 @@
  *
  * Unassigned register bits are preserved through read-modify-write.
  */
-#include <linux/hex.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/build_bug.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/hex.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
+#include <linux/math64.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -233,14 +234,38 @@ static int te_pol_profile_read(struct rtl_te_flow *te, u32 acc,
 	return te_table_access(te, acc, idx_bits, false, idx, words, 3);
 }
 
+static unsigned long *te_pol_live_slots(struct rtl_te_flow *te, u32 acc,
+					unsigned int *limit)
+{
+	if (acc == L3TE_POL_FLOW_ACC) {
+		*limit = L3TE_POL_FLOW_SLOTS;
+		return te->te_flow_live_slots;
+	}
+	if (acc == L3TE_POL_GRP_ACC) {
+		*limit = L3TE_POL_GRP_SLOTS;
+		return te->te_group_live_slots;
+	}
+	return NULL;
+}
+
 static int te_pol_profile_write(struct rtl_te_flow *te, u32 acc,
 				unsigned int idx_bits, unsigned int idx,
 				const u32 words[3])
 {
+	unsigned long *live;
+	unsigned int limit;
 	u32 tmp[3];
+	int ret;
 
 	memcpy(tmp, words, sizeof(tmp));
-	return te_table_access(te, acc, idx_bits, true, idx, tmp, 3);
+	ret = te_table_access(te, acc, idx_bits, true, idx, tmp, 3);
+	if (ret)
+		return ret;
+	live = te_pol_live_slots(te, acc, &limit);
+	if (!live || idx >= limit)
+		return 0;
+	__assign_bit(idx, live, !te_policer_idle(words));
+	return 0;
 }
 
 /*
@@ -248,28 +273,26 @@ static int te_pol_profile_write(struct rtl_te_flow *te, u32 acc,
  * register of a bank is shared by L3TE_POL_BANK_SLOTS slots, so its value may
  * not change while a sibling depends on it.
  */
-static int te_bank_scan(struct rtl_te_flow *te, u32 acc, unsigned int idx_bits,
-			unsigned int first, unsigned int skip, bool *busy)
+static void te_bank_scan(struct rtl_te_flow *te, u32 acc, unsigned int first,
+			 unsigned int skip, bool *busy)
 {
-	unsigned int i;
-	u32 words[3];
-	int ret;
+	const unsigned long *live;
+	unsigned int limit, i;
 
 	*busy = false;
+	live = te_pol_live_slots(te, acc, &limit);
+	if (!live)
+		return;
 	for (i = 0; i < L3TE_POL_BANK_SLOTS; i++) {
 		unsigned int idx = first + i;
 
 		if (idx == skip)
 			continue;
-		ret = te_pol_profile_read(te, acc, idx_bits, idx, words);
-		if (ret)
-			return ret;
-		if (!te_policer_idle(words)) {
+		if (idx < limit && test_bit(idx, live)) {
 			*busy = true;
 			break;
 		}
 	}
-	return 0;
 }
 
 /*
@@ -284,11 +307,9 @@ static int te_bank_cfg_set(struct rtl_te_flow *te, u32 cfg_reg, u32 acc,
 	unsigned int first = slot & ~(L3TE_POL_BANK_SLOTS - 1u);
 	bool busy;
 	u32 cfg;
-	int ret;
 
-	ret = te_bank_scan(te, acc, idx_bits, first, slot, &busy);
-	if (ret)
-		return ret;
+	(void)idx_bits;
+	te_bank_scan(te, acc, first, slot, &busy);
 
 	cfg = te_read(te, cfg_reg);
 	if (enable) {
@@ -345,6 +366,20 @@ static int te_policer_ready(struct rtl_te_flow *te)
 
 	te->policer_ready = true;
 	return 0;
+}
+
+int rtl_te_policer_ensure_ready(struct rtl_te_flow *te)
+{
+	unsigned long flags;
+	int ret;
+
+	if (!te || !te->regs)
+		return -EINVAL;
+
+	spin_lock_irqsave(&te->lock, flags);
+	ret = te_policer_ready(te);
+	spin_unlock_irqrestore(&te->lock, flags);
+	return ret;
 }
 
 static int te_flow_alloc_locked(struct rtl_te_flow *te, u64 cir_bps,
@@ -1902,6 +1937,225 @@ int rtl_te_audit_mib_clear(struct rtl_te_flow *te, int grp)
 		te->audit[grp].dl_bytes = 0;
 		te->audit[grp].ul_drop_pkts = 0;
 		te->audit[grp].dl_drop_pkts = 0;
+	}
+	spin_unlock_irqrestore(&te->lock, flags);
+	return ret;
+}
+
+/* ---------------------------------------------------------------------- */
+/* L3TE POL3 per-port ingress policing (Ethernet ports 0..6 -> slots 1..7) */
+/* ---------------------------------------------------------------------- */
+
+static void te_port_pol3_pack_1000(u64 cir_kbps, u64 pir_kbps, u32 burst_bytes,
+				   u32 words[3], u64 *cir_out, u64 *pir_out,
+				   u32 *cbs_out)
+{
+	struct rtl_te_policer_profile p;
+	u32 cir_m, cir_k, pir_m, pir_k, min_bs, cbs;
+
+	cir_kbps = clamp_t(u64, cir_kbps, 1ULL, 65535999ULL);
+	pir_kbps = clamp_t(u64, max(pir_kbps, cir_kbps), 1ULL, 65535999ULL);
+	cir_m = div_u64(cir_kbps, 1000ULL);
+	cir_k = (u32)(cir_kbps - (u64)cir_m * 1000ULL);
+	pir_m = div_u64(pir_kbps, 1000ULL);
+	pir_k = (u32)(pir_kbps - (u64)pir_m * 1000ULL);
+	min_bs = max_t(u32, 1u, (max(cir_m, pir_m) + 511u) >> 9);
+	cbs = clamp_t(u32, DIV_ROUND_UP(burst_bytes ?: 65536u, 256u),
+		      min_bs, L3TE_POL_BURST_MAX);
+
+	p.cir_lo = (u16)cir_k;
+	p.cir_hi = (u16)cir_m;
+	p.cbs = (u16)cbs;
+	p.pir_lo = (u16)pir_k;
+	p.pir_hi = (u16)pir_m;
+	p.pbs = (u16)cbs;
+	te_policer_pack(&p, words);
+
+	*cir_out = cir_kbps;
+	*pir_out = pir_kbps;
+	*cbs_out = cbs;
+}
+
+static void te_port_pol3_sync_bank0_locked(struct rtl_te_flow *te)
+{
+	bool any_active = false, any_dual = false;
+	u32 reg = L3TE_POL_FLOW3_CFG(0);
+	u32 cfg, want_type;
+	unsigned int i;
+
+	for (i = 0; i < RTL_TE_PORT_POL3_SLOTS; i++) {
+		if (!te->port_pol3[i].active)
+			continue;
+		any_active = true;
+		if (te->port_pol3[i].dual_rate)
+			any_dual = true;
+	}
+
+	want_type = !any_active ? L3TE_POL_CFG_TYPE_OFF :
+		    (any_dual ? L3TE_POL_CFG_TYPE_TRTCM : L3TE_POL_CFG_TYPE_ON);
+	cfg = te_read(te, reg);
+	if ((cfg & (L3TE_POL_CFG_TYPE | L3TE_POL_CFG_RATE_MODE)) != want_type)
+		te_write(te, reg,
+			 (cfg & ~(L3TE_POL_CFG_TYPE | L3TE_POL_CFG_RATE_MODE)) |
+			 want_type);
+}
+
+static int te_port_pol3_bank0_init(struct rtl_te_flow *te)
+{
+	u32 sentinel[3];
+	unsigned long flags;
+	unsigned int idx;
+	int ret;
+
+	if (READ_ONCE(te->pol3_bank0_inited))
+		return 0;
+
+	te_policer_sentinel(sentinel);
+	for (idx = 0; idx < L3TE_POL_BANK_SLOTS; idx++) {
+		spin_lock_irqsave(&te->lock, flags);
+		ret = te_pol_profile_write(te, L3TE_POL_FLOW3_ACC,
+					   L3TE_POL_FLOW3_IDX_BITS, idx,
+					   sentinel);
+		spin_unlock_irqrestore(&te->lock, flags);
+		if (ret)
+			return ret;
+		cond_resched();
+	}
+
+	spin_lock_irqsave(&te->lock, flags);
+	WRITE_ONCE(te->pol3_bank0_inited, true);
+	spin_unlock_irqrestore(&te->lock, flags);
+	return 0;
+}
+
+int rtl_te_port_pol3_set(struct rtl_te_flow *te, unsigned int port_id,
+			 bool enable, u64 cir_kbps, u64 pir_kbps,
+			 u32 burst_bytes)
+{
+	unsigned int slot = RTL_TE_PORT_POL3_BASE + port_id;
+	u64 eff_cir = 0, eff_pir = 0;
+	u32 words[3], eff_cbs = 0;
+	unsigned long flags;
+	int ret;
+
+	if (!te || !te->regs || port_id >= RTL_TE_PORT_POL3_SLOTS)
+		return -EINVAL;
+
+	if (enable) {
+		spin_lock_irqsave(&te->lock, flags);
+		ret = te_group_depth_ready(te);
+		if (!ret)
+			ret = te_policer_ready(te);
+		spin_unlock_irqrestore(&te->lock, flags);
+		if (ret)
+			return ret;
+
+		ret = te_port_pol3_bank0_init(te);
+		if (ret)
+			return ret;
+
+		te_port_pol3_pack_1000(cir_kbps, pir_kbps, burst_bytes, words,
+				       &eff_cir, &eff_pir, &eff_cbs);
+
+		spin_lock_irqsave(&te->lock, flags);
+		ret = te_pol_profile_write(te, L3TE_POL_FLOW3_ACC,
+					   L3TE_POL_FLOW3_IDX_BITS, slot,
+					   words);
+		if (!ret) {
+			te->port_pol3[port_id].active = true;
+			te->port_pol3[port_id].dual_rate = eff_pir > eff_cir;
+			te->port_pol3[port_id].cir_kbps = eff_cir;
+			te->port_pol3[port_id].pir_kbps = eff_pir;
+			te->port_pol3[port_id].cbs = eff_cbs;
+			te_port_pol3_sync_bank0_locked(te);
+		}
+		spin_unlock_irqrestore(&te->lock, flags);
+		return ret;
+	}
+
+	te_policer_sentinel(words);
+	spin_lock_irqsave(&te->lock, flags);
+	if (!te->port_pol3[port_id].active) {
+		spin_unlock_irqrestore(&te->lock, flags);
+		return 0;
+	}
+	ret = te_pol_profile_write(te, L3TE_POL_FLOW3_ACC,
+				   L3TE_POL_FLOW3_IDX_BITS, slot, words);
+	if (!ret) {
+		memset(&te->port_pol3[port_id], 0,
+		       sizeof(te->port_pol3[port_id]));
+		te_port_pol3_sync_bank0_locked(te);
+	}
+	spin_unlock_irqrestore(&te->lock, flags);
+	return ret;
+}
+
+int rtl_te_port_pol3_slot(struct rtl_te_flow *te, unsigned int port_id,
+			  u8 *slot)
+{
+	unsigned long flags;
+	bool active;
+
+	if (!te || !slot || port_id >= RTL_TE_PORT_POL3_SLOTS)
+		return -ENOENT;
+
+	spin_lock_irqsave(&te->lock, flags);
+	active = te->port_pol3[port_id].active;
+	spin_unlock_irqrestore(&te->lock, flags);
+	if (!active)
+		return -ENOENT;
+
+	*slot = RTL_TE_PORT_POL3_BASE + port_id;
+	return 0;
+}
+
+int rtl_te_port_pol3_read(struct rtl_te_flow *te, unsigned int port_id,
+			  u32 *type, u64 *cir_kbps, u64 *pir_kbps,
+			  u32 *cbs, u32 *pbs, u8 *slot)
+{
+	unsigned int hw_slot = RTL_TE_PORT_POL3_BASE + port_id;
+	struct rtl_te_policer_profile p;
+	u32 words[3], bank_type;
+	unsigned long flags;
+	int ret = 0;
+
+	if (type)
+		*type = 0;
+	if (cir_kbps)
+		*cir_kbps = 0;
+	if (pir_kbps)
+		*pir_kbps = 0;
+	if (cbs)
+		*cbs = 0;
+	if (pbs)
+		*pbs = 0;
+	if (slot)
+		*slot = 0;
+
+	if (!te || !te->regs || port_id >= RTL_TE_PORT_POL3_SLOTS)
+		return -EINVAL;
+
+	spin_lock_irqsave(&te->lock, flags);
+	bank_type = te_read(te, L3TE_POL_FLOW3_CFG(hw_slot)) & L3TE_POL_CFG_TYPE;
+	if (bank_type && te->port_pol3[port_id].active) {
+		ret = te_pol_profile_read(te, L3TE_POL_FLOW3_ACC,
+					  L3TE_POL_FLOW3_IDX_BITS, hw_slot,
+					  words);
+		if (!ret && !te_policer_idle(words)) {
+			te_policer_unpack(words, &p);
+			if (type)
+				*type = bank_type;
+			if (cir_kbps)
+				*cir_kbps = (u64)p.cir_hi * 1000ULL + p.cir_lo;
+			if (pir_kbps)
+				*pir_kbps = (u64)p.pir_hi * 1000ULL + p.pir_lo;
+			if (cbs)
+				*cbs = p.cbs;
+			if (pbs)
+				*pbs = p.pbs;
+			if (slot)
+				*slot = hw_slot;
+		}
 	}
 	spin_unlock_irqrestore(&te->lock, flags);
 	return ret;
@@ -3646,6 +3900,11 @@ static int te_hostpol_cmd_add(struct rtl_te_flow *te, char **tok,
 		return -EINVAL;
 	if (ivm > U8_MAX || egm > U8_MAX)
 		return -EINVAL;
+	if ((ivm != RTL_TE_HOSTPOL_VMETER_AUTO &&
+	     ivm >= RTL_TE_HOSTPOL_VMETERS) ||
+	    (egm != RTL_TE_HOSTPOL_VMETER_AUTO &&
+	     egm >= RTL_TE_HOSTPOL_VMETERS))
+		return -EINVAL;
 
 	return rtl_te_hostpol_add_vmeter(te, mac, ingress, egress, (u8)ivm,
 					 (u8)egm);
@@ -3908,6 +4167,8 @@ static ssize_t rtl_te_audit_write(struct file *file, const char __user *ubuf,
 			break;
 		tok[ntok++] = token;
 	}
+	if (te_next_token(&cur))
+		return -EINVAL;
 
 	if (!strcmp(cmd, "enable") && ntok == 1) {
 		if (kstrtouint(tok[0], 0, &val) || val > 1)
@@ -4023,6 +4284,7 @@ static void te_flow_debugfs_exit(struct rtl_te_flow *te)
 int rtl_te_flow_init(struct rtl9617c_ni *ni)
 {
 	struct rtl_te_flow *te = &ni->te;
+	unsigned int i;
 	u32 glb;
 
 	memset(te, 0, sizeof(*te));
@@ -4038,6 +4300,23 @@ int rtl_te_flow_init(struct rtl9617c_ni *ni)
 		   RTL_TE_HOSTPOL_SLOT_END - RTL_TE_AUDIT_DUMMY_POL1 + 1u);
 	te->dev = ni->dev;
 	te->regs = ni->regs;
+
+	for (i = 0; i < L3TE_POL_FLOW_SLOTS; i++) {
+		u32 words[3];
+
+		if (!te_pol_profile_read(te, L3TE_POL_FLOW_ACC,
+					 L3TE_POL_FLOW_IDX_BITS, i, words) &&
+		    !te_policer_idle(words))
+			set_bit(i, te->te_flow_live_slots);
+	}
+	for (i = 0; i < L3TE_POL_GRP_SLOTS; i++) {
+		u32 words[3];
+
+		if (!te_pol_profile_read(te, L3TE_POL_GRP_ACC,
+					 L3TE_POL_GRP_IDX_BITS, i, words) &&
+		    !te_policer_idle(words))
+			set_bit(i, te->te_group_live_slots);
+	}
 
 	/* Record, do not program.  NE 0x9004 bit25 is global hardware state
 	 * and the driver has no boot-time evidence for changing it, so the
@@ -4069,11 +4348,11 @@ void rtl_te_flow_exit(struct rtl9617c_ni *ni)
 	struct rtl_te_flow *te = &ni->te;
 	unsigned int flow, group, host;
 
+	te_flow_debugfs_exit(te);
 	mutex_lock(&te->audit_ctl_lock);
 	WRITE_ONCE(te->audit_enabled, false);
 	cancel_delayed_work_sync(&te->audit_poll_work);
 	mutex_unlock(&te->audit_ctl_lock);
-	te_flow_debugfs_exit(te);
 	/* POL1 0xA0..0xFF is reserved for host policing and is always marked,
 	 * so only the flow half of the bitmap says anything about leaks.
 	 */

@@ -4,6 +4,8 @@
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
 #include <linux/io.h>
+#include <net/net_namespace.h>
+#include <linux/net_tstamp.h>
 #include <linux/of.h>
 #include <linux/of_mdio.h>
 #include <linux/of_net.h>
@@ -35,11 +37,12 @@
  * [28:15] of that word is filled in by ni_dma.c.
  */
 #define TX_HDR_HIGH			BIT(13)
-#define TX_HDR_LOW(port)		((16 << 9) | ((port) << 3) | BIT(29))
+#define TX_HDR_HIGH_DEEPQ		BIT(30)
+#define TX_HDR_LOW(lspid, port)		(((lspid) << 9) | ((port) << 3) | BIT(29))
 #define GLB_RESET_QXGMII		BIT(31)
-#define XGE_COM_RX_RESET		BIT(15)
-#define XGE_COM_TX_RESET		BIT(14)
-#define XGE_COM_IFACE_RESET		BIT(13)
+#define XGE_COM_TX_RESET		BIT(15)
+#define XGE_COM_RX_RESET		BIT(14)
+#define XGE_COM_CNTR_RST		BIT(13)
 #define XGE_COM_MODE			GENMASK(6, 4)
 #define XGE_TX_2_KEEP			(~(RTL_NI_XGE_TX2_READ_THR | \
 					   RTL_NI_XGE_TX2_FIFO_AFULL))
@@ -89,11 +92,11 @@ static void rtl_ni_p6_mac_config(struct rtl9617c_ni *ni)
 	rtl_ni_write(ni, RTL_NI_XGE_MAC_CFG_TX_2,
 		     (val & XGE_TX_2_KEEP) | XGE_TX_2_INIT);
 
-	rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM, XGE_COM_IFACE_RESET | XGE_COM_MODE,
+	rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM, XGE_COM_CNTR_RST | XGE_COM_MODE,
 		   XGE_COM_RX_RESET | XGE_COM_TX_RESET);
 	usleep_range(10000, 11000);
 	rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM, XGE_COM_RX_RESET | XGE_COM_TX_RESET |
-		   XGE_COM_IFACE_RESET | XGE_COM_MODE, 0);
+		   XGE_COM_CNTR_RST | XGE_COM_MODE, 0);
 
 	val = rtl_ni_read(ni, RTL_NI_XGE_MISC_CONFIG) &
 	      ~(RTL_NI_XGE_MISC_GIGE_MODE | RTL_NI_XGE_MISC_INF_SEL);
@@ -121,9 +124,11 @@ static void rtl_ni_p6_iface_select(struct rtl9617c_ni *ni)
 		     RTL_NI_XGE_MISC_INF_SGMII);
 	usleep_range(10000, 11000);
 
-	rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM, 0, XGE_COM_IFACE_RESET);
-	usleep_range(10000, 11000);
-	rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM, XGE_COM_IFACE_RESET, 0);
+	/*
+	 * Do not pulse XGE_COM_CNTR_RST (BIT 13) here: it zeroes all 43 XGE
+	 * hardware MIB counters on every link/speed change and causes 48-bit
+	 * delta underflow (256 TiB jumps).
+	 */
 	rtl_ni_rmw(ni, RTL_NI_GLB_NITX_MISC_CFG,
 		   RTL_NI_GLB_NITX_XGE6_TX_DRAIN, 0);
 }
@@ -138,6 +143,13 @@ static int rtl_ni_port_serdes_apply(struct rtl9617c_ni_port *port,
 		rtl_ni_reset_rmw(ni, 0, GLB_RESET_QXGMII);
 		udelay(1);
 		rtl_ni_reset_rmw(ni, GLB_RESET_QXGMII, 0);
+		ret = phy_reset(port->serdes);
+		if (ret) {
+			dev_warn(ni->dev, "%s serdes reset failed: %d\n",
+				 port->dev->name, ret);
+			port->serdes_speed = SPEED_UNKNOWN;
+			return ret;
+		}
 	}
 
 	ret = phy_set_mode_ext(port->serdes, PHY_MODE_ETHERNET, interface);
@@ -157,38 +169,24 @@ static int rtl_ni_port_set_interface(struct rtl9617c_ni_port *port,
 				     phy_interface_t interface)
 {
 	struct rtl9617c_ni *ni = port->ni;
-	int ret;
 
 	if (!port->serdes || port->interface == interface)
 		return 0;
 
 	mutex_lock(&ni->lock);
-	ret = rtl_ni_port_serdes_apply(port, interface);
-	if (!ret) {
-		port->interface = interface;
-		if (port->id == RTL_NI_PORT_P6) {
-			rtl_ni_p6_mac_config(ni);
-			rtl_ni_p6_iface_select(ni);
-		}
-	}
+	port->interface = interface;
 	mutex_unlock(&ni->lock);
-	return ret;
+	return 0;
 }
 
 static void rtl_ni_port_set_speed(struct rtl9617c_ni_port *port, int speed)
 {
 	struct rtl9617c_ni *ni = port->ni;
+	bool xge = port->id == RTL_NI_PORT_P6;
 	int ret;
 
 	if (!port->serdes)
 		return;
-
-	if (port->id != RTL_NI_PORT_P6) {
-		ret = phy_set_speed(port->serdes, speed);
-		if (!ret)
-			port->serdes_speed = speed;
-		return;
-	}
 
 	mutex_lock(&ni->lock);
 	if (port->serdes_speed == speed) {
@@ -196,9 +194,19 @@ static void rtl_ni_port_set_speed(struct rtl9617c_ni_port *port, int speed)
 		return;
 	}
 
-	rtl_ni_reset_rmw(ni, 0, GLB_RESET_QXGMII);
-	udelay(1);
-	rtl_ni_reset_rmw(ni, GLB_RESET_QXGMII, 0);
+	if (xge) {
+		rtl_ni_reset_rmw(ni, 0, GLB_RESET_QXGMII);
+		udelay(1);
+		rtl_ni_reset_rmw(ni, GLB_RESET_QXGMII, 0);
+		ret = phy_reset(port->serdes);
+		if (ret) {
+			dev_warn(ni->dev, "%s serdes reset failed: %d\n",
+				 port->dev->name, ret);
+			port->serdes_speed = SPEED_UNKNOWN;
+			mutex_unlock(&ni->lock);
+			return;
+		}
+	}
 
 	ret = phy_set_speed(port->serdes, speed);
 	if (ret) {
@@ -210,8 +218,10 @@ static void rtl_ni_port_set_speed(struct rtl9617c_ni_port *port, int speed)
 	}
 
 	port->serdes_speed = speed;
-	rtl_ni_p6_mac_config(ni);
-	rtl_ni_p6_iface_select(ni);
+	if (xge) {
+		rtl_ni_p6_mac_config(ni);
+		rtl_ni_p6_iface_select(ni);
+	}
 	mutex_unlock(&ni->lock);
 }
 
@@ -250,15 +260,28 @@ int rtl_ni_serdes_bringup(struct rtl9617c_ni *ni)
 	usleep_range(1000, 2000);
 
 	for (id = 0; id < RTL_NI_PORTS; id++) {
+		int err;
+
 		port = ni->ports[id];
 		if (!port || !port->serdes)
 			continue;
-		ret = rtl_ni_port_serdes_apply(port, port->interface);
-		if (ret)
-			break;
+		err = phy_reset(port->serdes);
+		if (err && !ret)
+			ret = err;
 	}
 
-	if (ni->ports[RTL_NI_PORT_P6]) {
+	for (id = 0; id < RTL_NI_PORTS; id++) {
+		int err;
+
+		port = ni->ports[id];
+		if (!port || !port->serdes)
+			continue;
+		err = rtl_ni_port_serdes_apply(port, port->interface);
+		if (err && !ret)
+			ret = err;
+	}
+
+	if (!ret && ni->ports[RTL_NI_PORT_P6]) {
 		port = ni->ports[RTL_NI_PORT_P6];
 		rtl_ni_p6_mac_config(ni);
 		rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM,
@@ -270,7 +293,7 @@ int rtl_ni_serdes_bringup(struct rtl9617c_ni *ni)
 		rtl_ni_write(ni, RTL_NI_GLB_INTF_RST_CONFIG, 0);
 		rtl_ni_p6_iface_select(ni);
 		if (port->fixed_link && port->serdes)
-			phy_reset(port->serdes);
+			port->serdes_speed = SPEED_UNKNOWN;
 	}
 
 	ni->serdes_ready = !ret;
@@ -284,6 +307,9 @@ static struct rtl9617c_ni_port *rtl_ni_config_to_port(struct phylink_config *con
 
 static void rtl_ni_port_set_mac(struct rtl9617c_ni_port *port)
 {
+	if (!rtl_ni_is_ge(port->id))
+		return;
+
 	rtl_ni_rmw(port->ni, RTL_NI_PORT_STATIC(port->id), PORT_STATIC_MAC,
 		   FIELD_PREP(PORT_STATIC_MAC, port->dev->dev_addr[ETH_ALEN - 1]));
 }
@@ -308,7 +334,6 @@ static void rtl_ni_port_set_pause(struct rtl9617c_ni_port *port,
 	rtl_ni_rmw(ni, RTL_L2TE_FC_CTRL(port->id),
 		   L2TE_FC_RX_EN | L2TE_FC_TX_EN, l2te_fc);
 	rtl_ni_port_fc_ext_set(port, tx_pause, rx_pause);
-	rtl_ni_eee_sync_link(port);
 
 	if (rtl_ni_is_ge(port->id)) {
 		rtl_ni_rmw(ni, RTL_NI_PORT_RX(port->id), PORT_RX_FLOW_DISABLE,
@@ -387,18 +412,26 @@ static int rtl_ni_open(struct net_device *dev)
 
 	if (p6_resync) {
 		mutex_lock(&ni->lock);
-		rtl_ni_port_serdes_apply(port, port->interface);
-		rtl_ni_p6_mac_config(ni);
-		rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM,
-			   RTL_NI_XGE_MAC_CFG_COM_CLR_ON_RD |
-			   RTL_NI_XGE_MAC_CFG_COM_RT_MIB_EN,
-			   RTL_NI_XGE_MAC_CFG_COM_RT_MIB_EN);
-		rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_RX, XGE_RX_CLEAR, XGE_RX_INIT);
-		rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_TX, XGE_TX_INIT, XGE_TX_INIT);
-		rtl_ni_write(ni, RTL_NI_GLB_INTF_RST_CONFIG, 0);
-		rtl_ni_p6_iface_select(ni);
-		phy_reset(port->serdes);
+		ret = rtl_ni_port_serdes_apply(port, port->interface);
+		if (!ret) {
+			rtl_ni_p6_mac_config(ni);
+			rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM,
+				   RTL_NI_XGE_MAC_CFG_COM_CLR_ON_RD |
+				   RTL_NI_XGE_MAC_CFG_COM_RT_MIB_EN,
+				   RTL_NI_XGE_MAC_CFG_COM_RT_MIB_EN);
+			rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_RX, XGE_RX_CLEAR,
+				   XGE_RX_INIT);
+			rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_TX, XGE_TX_INIT,
+				   XGE_TX_INIT);
+			rtl_ni_write(ni, RTL_NI_GLB_INTF_RST_CONFIG, 0);
+			rtl_ni_p6_iface_select(ni);
+			port->serdes_speed = SPEED_UNKNOWN;
+		}
 		mutex_unlock(&ni->lock);
+		if (ret) {
+			rtl_ni_engine_put(ni);
+			return ret;
+		}
 	}
 
 	if (rtl_ni_is_ge(id)) {
@@ -456,19 +489,31 @@ static int rtl_ni_stop(struct net_device *dev)
 #define RTL_NI_TX_FRAME_MAX		(RTL_NI_PORT_MAX_MTU + ETH_HLEN + \
 					 2 * VLAN_HLEN)
 
-static netdev_tx_t rtl_ni_start_xmit(struct sk_buff *skb, struct net_device *dev)
+static netdev_tx_t rtl_ni_start_xmit(struct sk_buff *skb, struct net_device *dev,
+				     bool *sent)
 {
 	struct rtl9617c_ni_port *port = netdev_priv(dev);
 	unsigned int egress = rtl_ni_is_ge(port->id) ? port->id : RTL_NI_PORT_P6;
+	bool use_deepq = READ_ONCE(rtl_ni_tx_deepq) &&
+			 port->ni->qm.lan_dq_bufs > 0 &&
+			 !(skb_shinfo(skb)->tx_flags & SKBTX_HW_TSTAMP);
+	/*
+	 * L2FE_PP remaps DMA_LSO lspid 17 -> 9 and 16 -> 8. Matching lspid=9
+	 * and ldpid=egress in L2FE_ARB_PORT_DBUF sets dbuf_flag=1 so normal
+	 * CPU LAN TX enters L3QM LAN DeepQ, while PTP HW-timestamp frames
+	 * keep lspid=16 (-> 8) and bypass DeepQ directly to L2TM.
+	 */
+	unsigned int lspid = use_deepq ? 17U : 16U;
+	u32 hdr_high = use_deepq ? TX_HDR_HIGH_DEEPQ : TX_HDR_HIGH;
 	const struct rtl9617c_ni_frame frame = {
-		.header_high = TX_HDR_HIGH,
-		.header_low = TX_HDR_LOW(egress) | (skb->priority & 7U),
+		.header_high = hdr_high,
+		.header_low = TX_HDR_LOW(lspid, egress) | (skb->priority & 7U),
 	};
 
 	/*
-	 * GSO super-packets up to rtl_ni_tx_gso_max() (65500 B with tx_sg=1,
-	 * 2032 B linear fallback with tx_sg=0) are accepted; all other frames
-	 * stay under the 1558-byte single-frame ceiling.
+	 * GSO super-packets up to rtl_ni_tx_gso_max() (65500 B for both
+	 * single-descriptor linear TSO and multi-descriptor SG) are accepted;
+	 * all other frames stay under the 1558-byte single-frame ceiling.
 	 */
 	if (skb->len < ETH_HLEN ||
 	    skb->len > (skb_is_gso(skb) ? rtl_ni_tx_gso_max() :
@@ -477,7 +522,7 @@ static netdev_tx_t rtl_ni_start_xmit(struct sk_buff *skb, struct net_device *dev
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
-	return rtl_ni_xmit_frame(port->ni, dev, skb, &frame);
+	return rtl_ni_xmit_frame(port->ni, dev, skb, &frame, sent);
 }
 
 static int rtl_ni_port_mac_probe(struct rtl9617c_ni_port *port)
@@ -508,7 +553,7 @@ static void rtl_ni_port_mac(struct rtl9617c_ni_port *port)
 	u8 mac[ETH_ALEN];
 
 	ether_addr_copy(mac, port->ni->mac);
-	eth_addr_add(mac, port->mac_offset);
+	mac[ETH_ALEN - 1] = port->ni->mac[ETH_ALEN - 1] + port->mac_offset;
 	eth_hw_addr_set(port->dev, mac);
 }
 
@@ -518,13 +563,16 @@ static int rtl_ni_set_mac_address(struct net_device *dev, void *addr)
 	struct rtl9617c_ni *ni = port->ni;
 	struct sockaddr *sa = addr;
 	unsigned int id;
-	u64 val;
+	u8 mac[ETH_ALEN];
 
 	if (!is_valid_ether_addr(sa->sa_data))
 		return -EADDRNOTAVAIL;
 
-	val = ether_addr_to_u64(sa->sa_data) - port->mac_offset;
-	u64_to_ether_addr(val & GENMASK_ULL(47, 0), ni->mac);
+	ether_addr_copy(mac, sa->sa_data);
+	mac[ETH_ALEN - 1] -= port->mac_offset;
+	if (!is_valid_ether_addr(mac))
+		return -EADDRNOTAVAIL;
+	ether_addr_copy(ni->mac, mac);
 	rtl_ni_set_mac(ni);
 	for (id = 0; id < RTL_NI_PORTS; id++) {
 		struct rtl9617c_ni_port *p = ni->ports[id];
@@ -576,16 +624,9 @@ static int rtl_ni_port_open(struct net_device *dev)
 	struct rtl9617c_ni_port *port = netdev_priv(dev);
 	int ret;
 
-	if (rtl_ni_is_ge(port->id) || port->id == RTL_NI_PORT_P6) {
-		dev->hw_features |= NETIF_F_HW_TC | NETIF_F_HW_VLAN_CTAG_FILTER;
-		dev->features |= NETIF_F_HW_TC | NETIF_F_HW_VLAN_CTAG_FILTER;
-	}
-
 	ret = rtl_ni_open(dev);
-	if (!ret) {
-		rtl_ni_fc_ext_init(port->ni);
+	if (!ret)
 		rtl_ni_l2fe_register_ni(port->ni);
-	}
 
 	return ret;
 }
@@ -595,17 +636,20 @@ static netdev_tx_t rtl_ni_port_xmit(struct sk_buff *skb,
 {
 	struct rtl9617c_ni_port *port = netdev_priv(dev);
 	struct sk_buff *ts_skb = NULL;
+	bool sent = false;
 	netdev_tx_t ret;
 
 	if (unlikely((skb_shinfo(skb)->tx_flags & SKBTX_HW_TSTAMP) &&
-		     skb->len >= ETH_HLEN))
+		     skb->len >= ETH_HLEN &&
+		     skb->len <= (skb_is_gso(skb) ? rtl_ni_tx_gso_max() :
+						   RTL_NI_TX_FRAME_MAX)))
 		ts_skb = rtl_ni_ptp_tx_prepare(port, skb);
-	ret = rtl_ni_start_xmit(skb, dev);
+	ret = rtl_ni_start_xmit(skb, dev, &sent);
 	if (unlikely(ts_skb)) {
-		if (ret == NETDEV_TX_OK)
+		if (ret == NETDEV_TX_OK && sent)
 			rtl_ni_ptp_tx_commit(port, ts_skb);
 		else
-			dev_kfree_skb_any(ts_skb);
+			rtl_ni_ptp_tx_cancel(port, ts_skb);
 	}
 	return ret;
 }
@@ -645,12 +689,15 @@ static netdev_features_t rtl_ni_features_check(struct sk_buff *skb,
 					       struct net_device *dev,
 					       netdev_features_t features)
 {
+	unsigned int wire_len = skb->len +
+				(skb_vlan_tag_present(skb) ? VLAN_HLEN : 0);
+
 	if (skb_has_frag_list(skb))
 		features &= ~(NETIF_F_GSO_MASK | NETIF_F_SG);
-	if (skb_shinfo(skb)->nr_frags > MAX_SKB_FRAGS)
+	if (READ_ONCE(rtl_ni_tx_sg) && skb_shinfo(skb)->nr_frags > MAX_SKB_FRAGS)
 		features &= ~NETIF_F_GSO_MASK;
 	if (skb_is_gso(skb) &&
-	    (skb->encapsulation || skb->len > rtl_ni_tx_gso_max()))
+	    (skb->encapsulation || wire_len > rtl_ni_tx_gso_max()))
 		features &= ~NETIF_F_GSO_MASK;
 	return features;
 }
@@ -792,7 +839,7 @@ static void rtl_ni_port_destroy(struct rtl9617c_ni_port *port)
 /*
  * Advertise TX offloads from the module parameters in ni_dma.c (tx_csum,
  * tso, tso_v6, tx_sg, tx_multivp).  When tx_sg=0 (default), 4 per-CPU DMA VPs
- * {8,1,2,3} use the single-descriptor linear bounce path (up to 2032 B) safely
+ * {8,1,2,3} use single-descriptor linear TX (up to 65500 B for TSO) safely
  * alongside WFO VP 9/10; when tx_sg=1, multi-descriptor SG (up to 65500 B) is
  * serialized onto ring 0 (VP 8) with the Taurus mod-8 split workaround.
  */
@@ -808,66 +855,130 @@ static unsigned int rtl_ni_tx_queue_count(void)
 	       RTL_NI_TX_RINGS : 1;
 }
 
-static void rtl_ni_port_offload(struct net_device *dev)
+static unsigned int rtl_ni_tx_tso_max_segs(void)
 {
+	return READ_ONCE(rtl_ni_tx_sg) ? (MAX_SKB_FRAGS + 1) : GSO_MAX_SEGS;
+}
+
+static int rtl_ni_port_offload(struct net_device *dev)
+{
+	netdev_features_t active = rtl_ni_fix_features(dev,
+						       RTL9617C_NI_TX_OFFLOAD_FEATURES);
 	unsigned int txqs = rtl_ni_tx_queue_count();
 
 	dev->hw_features |= RTL9617C_NI_TX_OFFLOAD_FEATURES;
 	dev->wanted_features |= RTL9617C_NI_TX_OFFLOAD_FEATURES;
-	dev->features |= rtl_ni_fix_features(dev, RTL9617C_NI_TX_OFFLOAD_FEATURES);
-	netif_set_tso_max_size(dev, rtl_ni_tx_gso_max());
-	netif_set_tso_max_segs(dev, MAX_SKB_FRAGS + 1);
-	netif_set_real_num_tx_queues(dev, txqs);
+	dev->features |= active;
+	dev->vlan_features = (dev->vlan_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) |
+			     active;
+	netif_set_tso_max_size(dev, rtl_ni_tx_gso_max() - VLAN_HLEN);
+	netif_set_tso_max_segs(dev, rtl_ni_tx_tso_max_segs());
+	return netif_set_real_num_tx_queues(dev, txqs);
+}
+
+static void rtl_ni_port_apply_features(struct net_device *dev,
+				       netdev_features_t wanted,
+				       unsigned int tso_max,
+				       unsigned int tso_segs,
+				       unsigned int txqs)
+{
+	if (netif_set_real_num_tx_queues(dev, txqs))
+		dev_warn_ratelimited(&dev->dev, "failed to set %u TX queues\n",
+				     txqs);
+	netif_set_tso_max_size(dev, tso_max);
+	WRITE_ONCE(dev->gso_max_size, dev->tso_max_size);
+	WRITE_ONCE(dev->gso_ipv4_max_size, dev->tso_max_size);
+	netif_set_tso_max_segs(dev, tso_segs);
+	WRITE_ONCE(dev->gso_max_segs, dev->tso_max_segs);
+	dev->wanted_features =
+		(dev->wanted_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) | wanted;
+	dev->vlan_features =
+		(dev->vlan_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) | wanted;
+	netdev_update_features(dev);
+}
+
+static struct rtl9617c_ni *rtl_ni_find_instance_locked(void)
+{
+	struct rtl9617c_ni *ni = NULL;
+	struct net_device *dev;
+	struct net *net;
+
+	down_read(&net_rwsem);
+	for_each_net(net) {
+		for_each_netdev(net, dev) {
+			if (dev->netdev_ops != &rtl_ni_netdev_ops)
+				continue;
+			ni = ((struct rtl9617c_ni_port *)netdev_priv(dev))->ni;
+			goto out;
+		}
+	}
+out:
+	up_read(&net_rwsem);
+	return ni;
 }
 
 void rtl_ni_ports_update_features(void)
 {
 	netdev_features_t wanted = rtl9617c_ni_tx_offload_features();
-	unsigned int gso_max = rtl_ni_tx_gso_max();
+	unsigned int tso_max = rtl_ni_tx_gso_max() - VLAN_HLEN;
+	unsigned int tso_segs = rtl_ni_tx_tso_max_segs();
 	unsigned int txqs = rtl_ni_tx_queue_count();
 	struct rtl9617c_ni *ni = NULL;
 	struct net_device *dev;
+	struct net *net;
 
 	if (system_state < SYSTEM_RUNNING)
 		return;
 
 	rtnl_lock();
-	for_each_netdev(&init_net, dev) {
-		if (dev->netdev_ops == &rtl_ni_netdev_ops) {
+	down_read(&net_rwsem);
+	for_each_net(net) {
+		for_each_netdev(net, dev) {
+			if (dev->netdev_ops != &rtl_ni_netdev_ops)
+				continue;
 			if (!ni)
-				ni = ((struct rtl9617c_ni_port *)netdev_priv(dev))->ni;
-			netif_set_real_num_tx_queues(dev, txqs);
-			netif_set_tso_max_size(dev, gso_max);
-			netif_set_tso_max_segs(dev, MAX_SKB_FRAGS + 1);
-			dev->wanted_features =
-				(dev->wanted_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) |
-				wanted;
-			netdev_update_features(dev);
+				ni = ((struct rtl9617c_ni_port *)
+				      netdev_priv(dev))->ni;
+			rtl_ni_port_apply_features(dev, wanted, tso_max,
+						   tso_segs, txqs);
 		}
 	}
+	up_read(&net_rwsem);
 	rtl_ni_notify_pon_features(ni);
 	rtnl_unlock();
 }
 
 void rtl_ni_ports_rss_apply(void)
 {
-	struct rtl9617c_ni *ni = NULL;
-	struct net_device *dev;
+	struct rtl9617c_ni *ni;
 
 	if (system_state < SYSTEM_RUNNING)
 		return;
 
 	rtnl_lock();
-	for_each_netdev(&init_net, dev) {
-		if (dev->netdev_ops == &rtl_ni_netdev_ops) {
-			ni = ((struct rtl9617c_ni_port *)netdev_priv(dev))->ni;
-			break;
-		}
-	}
+	ni = rtl_ni_find_instance_locked();
 	if (ni) {
 		mutex_lock(&ni->lock);
 		if (ni->qm.ready)
 			rtl_ni_qm_rss_apply(ni);
+		mutex_unlock(&ni->lock);
+	}
+	rtnl_unlock();
+}
+
+void rtl_ni_ports_deepq_apply(void)
+{
+	struct rtl9617c_ni *ni;
+
+	if (system_state < SYSTEM_RUNNING)
+		return;
+
+	rtnl_lock();
+	ni = rtl_ni_find_instance_locked();
+	if (ni) {
+		mutex_lock(&ni->lock);
+		if (ni->qm.ready)
+			rtl_ni_qm_tx_deepq_apply(ni, READ_ONCE(rtl_ni_tx_deepq));
 		mutex_unlock(&ni->lock);
 	}
 	rtnl_unlock();
@@ -916,7 +1027,13 @@ static int rtl_ni_port_create(struct rtl9617c_ni *ni, struct device_node *np)
 	if (rtl_ni_is_ge(id))
 		dev->hw_features |= NETIF_F_LOOPBACK;
 	dev->features |= NETIF_F_RXCSUM;
-	rtl_ni_port_offload(dev);
+	if (rtl_ni_is_ge(id) || id == RTL_NI_PORT_P6) {
+		dev->hw_features |= NETIF_F_HW_TC | NETIF_F_HW_VLAN_CTAG_FILTER;
+		dev->features |= NETIF_F_HW_TC | NETIF_F_HW_VLAN_CTAG_FILTER;
+	}
+	ret = rtl_ni_port_offload(dev);
+	if (ret)
+		goto err;
 	ret = rtl_ni_port_mac_probe(port);
 	if (ret)
 		goto err;

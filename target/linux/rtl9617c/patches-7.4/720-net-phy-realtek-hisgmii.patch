@@ -39,7 +39,7 @@ diff --git a/drivers/net/phy/realtek/realtek.h b/drivers/net/phy/realtek/realtek
 index c59089aca..59a178302 100644
 --- a/drivers/net/phy/realtek/realtek.h
 +++ b/drivers/net/phy/realtek/realtek.h
-@@ -17,6 +17,44 @@ struct rtl826x_priv {
+@@ -17,6 +17,46 @@ struct rtl826x_priv {
  	unsigned int sds_retries;
  };
  
@@ -74,13 +74,15 @@ index c59089aca..59a178302 100644
 +int rtl8221b_hisgmii_probe(struct phy_device *phydev);
 +int rtl8221b_hisgmii_config_init(struct phy_device *phydev);
 +int rtl8221b_hisgmii_get_features(struct phy_device *phydev);
++int rtl8221b_hisgmii_get_rate_matching(struct phy_device *phydev,
++				       phy_interface_t iface);
 +int rtl8221b_hisgmii_read_status(struct phy_device *phydev);
 +int rtl8221b_led_brightness_set(struct phy_device *phydev, u8 index,
-+					enum led_brightness value);
++				enum led_brightness value);
 +int rtl8221b_led_hw_control_set(struct phy_device *phydev, u8 index,
-+					unsigned long rules);
++				unsigned long rules);
 +int rtl8221b_led_polarity_set(struct phy_device *phydev, int index,
-+				      unsigned long modes);
++			      unsigned long modes);
 +#endif
 +
  #endif /* REALTEK_H */
@@ -231,7 +233,7 @@ index 3458f420b..ce867e5de 100644
 +	bool active_low = false;
 +	u32 mode;
 +
-+	if (index >= RTL8211x_LED_COUNT)
++	if (index < 0 || index >= RTL8211x_LED_COUNT)
 +		return -EINVAL;
 +
 +	for_each_set_bit(mode, &modes, __PHY_LED_MODES_NUM) {
@@ -266,7 +268,7 @@ index 3458f420b..ce867e5de 100644
  {
  	int ret = genphy_c45_pma_resume(phydev);
  
-@@ -4291,6 +4344,24 @@ static int rtl826x_set_tunable(struct phy_device *phydev,
+@@ -4291,6 +4344,29 @@ static int rtl826x_set_tunable(struct phy_device *phydev,
  }
  
  static struct phy_driver realtek_drvs[] = {
@@ -276,9 +278,14 @@ index 3458f420b..ce867e5de 100644
 +		.name		= "RTL8221B HiSGMII 2.5Gbps PHY",
 +		.probe		= rtl8221b_hisgmii_probe,
 +		.get_features	= rtl8221b_hisgmii_get_features,
++		.get_rate_matching = rtl8221b_hisgmii_get_rate_matching,
 +		.config_init	= rtl8221b_hisgmii_config_init,
 +		.config_aneg	= rtl822x_c45_config_aneg,
 +		.read_status	= rtl8221b_hisgmii_read_status,
++		.read_page	= rtl821x_read_page,
++		.write_page	= rtl821x_write_page,
++		.read_mmd	= rtl822xb_read_mmd,
++		.write_mmd	= rtl822xb_write_mmd,
 +		.suspend	= genphy_c45_pma_suspend,
 +		.resume		= rtlgen_c45_resume,
 +		.led_brightness_set = rtl8221b_led_brightness_set,
@@ -291,7 +298,7 @@ index 3458f420b..ce867e5de 100644
  	{
  		PHY_ID_MATCH_EXACT(0x00008201),
  		.name		= "RTL8201CP Ethernet",
-@@ -4492,8 +4563,8 @@ static struct phy_driver realtek_drvs[] = {
+@@ -4492,8 +4568,8 @@ static struct phy_driver realtek_drvs[] = {
  		.read_mmd	= rtl822xb_read_mmd,
  		.write_mmd	= rtl822xb_write_mmd,
  		.led_brightness_set = rtl822xb_led_brightness_set,
@@ -302,7 +309,7 @@ index 3458f420b..ce867e5de 100644
  		.led_hw_control_set = rtl822xb_led_hw_control_set,
  	}, {
  		.match_phy_device = rtl8221b_vm_cg_match_phy_device,
-@@ -4516,8 +4587,8 @@ static struct phy_driver realtek_drvs[] = {
+@@ -4516,8 +4592,8 @@ static struct phy_driver realtek_drvs[] = {
  		.read_mmd	= rtl822xb_read_mmd,
  		.write_mmd	= rtl822xb_write_mmd,
  		.led_brightness_set = rtl822xb_led_brightness_set,

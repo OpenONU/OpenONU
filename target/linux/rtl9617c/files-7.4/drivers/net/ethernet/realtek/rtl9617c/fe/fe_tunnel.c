@@ -235,7 +235,8 @@ unlock:
 	return ret;
 }
 
-int rtl_fe_eif_free(struct rtl_fe *fe, unsigned int hash)
+static int rtl_fe_eif_free_guarded(struct rtl_fe *fe, unsigned int hash,
+				   bool reject_flow)
 {
 	struct rtl_fe_tunnel *t;
 	struct rtl_fe_eif_slot *slot;
@@ -249,6 +250,16 @@ int rtl_fe_eif_free(struct rtl_fe *fe, unsigned int hash)
 	t = fe->tunnel;
 
 	mutex_lock(&t->lock);
+	if (reject_flow &&
+	    hash - RTL_FE_DUAL_HASH_EIF_BASE < RTL_FE_DUAL_CONTROL_ENTRIES) {
+		unsigned int ctrl = hash - RTL_FE_DUAL_HASH_EIF_BASE;
+
+		if (test_bit(ctrl, t->control) &&
+		    t->control_slot[ctrl].owner == RTL_FE_DUAL_OWNER_FLOW) {
+			ret = -EBUSY;
+			goto unlock;
+		}
+	}
 	slot = &t->eif[hash];
 	if (!slot->used) {
 		ret = -ENOENT;
@@ -270,6 +281,11 @@ int rtl_fe_eif_free(struct rtl_fe *fe, unsigned int hash)
 unlock:
 	mutex_unlock(&t->lock);
 	return ret;
+}
+
+int rtl_fe_eif_free(struct rtl_fe *fe, unsigned int hash)
+{
+	return rtl_fe_eif_free_guarded(fe, hash, false);
 }
 
 /* The 64-byte Content entry is entered as 128 hex digits, eight per 32-bit
@@ -954,7 +970,7 @@ static int rtl_fe_dual_table_alloc(struct rtl_fe *fe, unsigned long *bitmap,
 static int rtl_fe_dual_table_free(struct rtl_fe *fe, unsigned long *bitmap,
 				  struct rtl_fe_dual_slot *slots,
 				  unsigned int entries, unsigned int index,
-				  u32 select, bool clear)
+				  u32 select, bool clear, bool reject_flow)
 {
 	struct rtl_fe_tunnel *t = fe->tunnel;
 	int ret;
@@ -965,6 +981,10 @@ static int rtl_fe_dual_table_free(struct rtl_fe *fe, unsigned long *bitmap,
 	mutex_lock(&t->lock);
 	if (!test_bit(index, bitmap)) {
 		ret = -ENOENT;
+		goto unlock;
+	}
+	if (reject_flow && slots[index].owner == RTL_FE_DUAL_OWNER_FLOW) {
+		ret = -EBUSY;
 		goto unlock;
 	}
 	if (clear) {
@@ -985,9 +1005,11 @@ unlock:
 }
 
 static int rtl_fe_dual_table_write(struct rtl_fe *fe, unsigned long *bitmap,
+				   const struct rtl_fe_dual_slot *slots,
 				   unsigned int entries, unsigned int index,
 				   u32 select,
-				   const u32 words[RTL_FE_DUAL_WORDS])
+				   const u32 words[RTL_FE_DUAL_WORDS],
+				   bool reject_flow)
 {
 	struct rtl_fe_tunnel *t = fe->tunnel;
 	int ret;
@@ -998,6 +1020,8 @@ static int rtl_fe_dual_table_write(struct rtl_fe *fe, unsigned long *bitmap,
 	mutex_lock(&t->lock);
 	if (!test_bit(index, bitmap))
 		ret = -ENOENT;
+	else if (reject_flow && slots[index].owner == RTL_FE_DUAL_OWNER_FLOW)
+		ret = -EBUSY;
 	else
 		ret = rtl_fe_dual_hw_write(fe, select, index, words);
 	mutex_unlock(&t->lock);
@@ -1033,19 +1057,27 @@ int rtl_fe_dual_content_alloc(struct rtl_fe *fe, unsigned int *index,
 				       RTL_FE_DUAL_CONTENT_ENTRIES, owner, index);
 }
 
+static int rtl_fe_dual_content_release(struct rtl_fe *fe, unsigned int index,
+				       bool clear)
+{
+	return rtl_fe_dual_table_free(fe, fe->tunnel->content,
+				      fe->tunnel->content_slot,
+				      RTL_FE_DUAL_CONTENT_ENTRIES, index,
+				      RTL_FE_DUAL_SEL_CONTENT, clear, false);
+}
+
 int rtl_fe_dual_content_free(struct rtl_fe *fe, unsigned int index)
 {
 	if (!fe || !fe->tunnel)
 		return -ENODEV;
-	return rtl_fe_dual_table_free(fe, fe->tunnel->content,
-				      fe->tunnel->content_slot,
-				      RTL_FE_DUAL_CONTENT_ENTRIES, index,
-				      RTL_FE_DUAL_SEL_CONTENT,
-				      rtl_fe_dual_clear_on_free);
+	return rtl_fe_dual_content_release(fe, index,
+					   rtl_fe_dual_clear_on_free);
 }
 
-int rtl_fe_dual_content_write(struct rtl_fe *fe, unsigned int index,
-			      const u32 words[RTL_FE_DUAL_WORDS])
+static int rtl_fe_dual_content_write_guarded(struct rtl_fe *fe,
+					     unsigned int index,
+					     const u32 words[RTL_FE_DUAL_WORDS],
+					     bool reject_flow)
 {
 	u32 hw[RTL_FE_DUAL_WORDS];
 
@@ -1055,8 +1087,16 @@ int rtl_fe_dual_content_write(struct rtl_fe *fe, unsigned int index,
 		return -EINVAL;
 	rtl_fe_dual_content_swap(hw, words);
 	return rtl_fe_dual_table_write(fe, fe->tunnel->content,
+				       fe->tunnel->content_slot,
 				       RTL_FE_DUAL_CONTENT_ENTRIES, index,
-				       RTL_FE_DUAL_SEL_CONTENT, hw);
+				       RTL_FE_DUAL_SEL_CONTENT, hw,
+				       reject_flow);
+}
+
+int rtl_fe_dual_content_write(struct rtl_fe *fe, unsigned int index,
+			      const u32 words[RTL_FE_DUAL_WORDS])
+{
+	return rtl_fe_dual_content_write_guarded(fe, index, words, false);
 }
 
 int rtl_fe_dual_content_read(struct rtl_fe *fe, unsigned int index,
@@ -1087,15 +1127,21 @@ int rtl_fe_dual_control_alloc(struct rtl_fe *fe, unsigned int *index,
 				       RTL_FE_DUAL_CONTROL_ENTRIES, owner, index);
 }
 
+static int rtl_fe_dual_control_release(struct rtl_fe *fe, unsigned int index,
+				       bool clear)
+{
+	return rtl_fe_dual_table_free(fe, fe->tunnel->control,
+				      fe->tunnel->control_slot,
+				      RTL_FE_DUAL_CONTROL_ENTRIES, index,
+				      RTL_FE_DUAL_SEL_CONTROL, clear, false);
+}
+
 int rtl_fe_dual_control_free(struct rtl_fe *fe, unsigned int index)
 {
 	if (!fe || !fe->tunnel)
 		return -ENODEV;
-	return rtl_fe_dual_table_free(fe, fe->tunnel->control,
-				      fe->tunnel->control_slot,
-				      RTL_FE_DUAL_CONTROL_ENTRIES, index,
-				      RTL_FE_DUAL_SEL_CONTROL,
-				      rtl_fe_dual_clear_on_free);
+	return rtl_fe_dual_control_release(fe, index,
+					   rtl_fe_dual_clear_on_free);
 }
 
 int rtl_fe_dual_control_write(struct rtl_fe *fe, unsigned int index,
@@ -1104,8 +1150,9 @@ int rtl_fe_dual_control_write(struct rtl_fe *fe, unsigned int index,
 	if (!fe || !fe->tunnel)
 		return -ENODEV;
 	return rtl_fe_dual_table_write(fe, fe->tunnel->control,
+				       fe->tunnel->control_slot,
 				       RTL_FE_DUAL_CONTROL_ENTRIES, index,
-				       RTL_FE_DUAL_SEL_CONTROL, words);
+				       RTL_FE_DUAL_SEL_CONTROL, words, false);
 }
 
 int rtl_fe_dual_control_read(struct rtl_fe *fe, unsigned int index,
@@ -1118,8 +1165,10 @@ int rtl_fe_dual_control_read(struct rtl_fe *fe, unsigned int index,
 				      RTL_FE_DUAL_SEL_CONTROL, words);
 }
 
-int rtl_fe_dual_control_set_type(struct rtl_fe *fe, unsigned int index,
-				 unsigned int type)
+static int rtl_fe_dual_control_set_type_guarded(struct rtl_fe *fe,
+						unsigned int index,
+						unsigned int type,
+						bool reject_flow)
 {
 	struct rtl_fe_dual_control control;
 	u32 words[RTL_FE_DUAL_WORDS];
@@ -1140,6 +1189,9 @@ int rtl_fe_dual_control_set_type(struct rtl_fe *fe, unsigned int index,
 	mutex_lock(&t->lock);
 	if (!test_bit(index, t->control)) {
 		ret = -ENOENT;
+	} else if (reject_flow &&
+		   t->control_slot[index].owner == RTL_FE_DUAL_OWNER_FLOW) {
+		ret = -EBUSY;
 	} else {
 		ret = rtl_fe_dual_hw_write(fe, RTL_FE_DUAL_SEL_CONTROL, index,
 					   words);
@@ -1148,6 +1200,12 @@ int rtl_fe_dual_control_set_type(struct rtl_fe *fe, unsigned int index,
 	}
 	mutex_unlock(&t->lock);
 	return ret;
+}
+
+int rtl_fe_dual_control_set_type(struct rtl_fe *fe, unsigned int index,
+				 unsigned int type)
+{
+	return rtl_fe_dual_control_set_type_guarded(fe, index, type, false);
 }
 
 int rtl_fe_dual_fmr_alloc(struct rtl_fe *fe, unsigned int *index,
@@ -1168,11 +1226,12 @@ int rtl_fe_dual_fmr_free(struct rtl_fe *fe, unsigned int index)
 				      fe->tunnel->fmr_slot,
 				      RTL_FE_DUAL_FMR_ENTRIES, index,
 				      RTL_FE_DUAL_SEL_FMR,
-				      rtl_fe_dual_clear_on_free);
+				      rtl_fe_dual_clear_on_free, false);
 }
 
-int rtl_fe_dual_fmr_write(struct rtl_fe *fe, unsigned int index,
-			  const u32 words[RTL_FE_DUAL_WORDS])
+static int rtl_fe_dual_fmr_write_guarded(struct rtl_fe *fe, unsigned int index,
+					 const u32 words[RTL_FE_DUAL_WORDS],
+					 bool reject_flow)
 {
 	struct rtl_fe_tunnel *t;
 	int ret;
@@ -1186,6 +1245,9 @@ int rtl_fe_dual_fmr_write(struct rtl_fe *fe, unsigned int index,
 	mutex_lock(&t->lock);
 	if (!test_bit(index, t->fmr)) {
 		ret = -ENOENT;
+	} else if (reject_flow &&
+		   t->fmr_slot[index].owner == RTL_FE_DUAL_OWNER_FLOW) {
+		ret = -EBUSY;
 	} else {
 		ret = rtl_fe_dual_hw_write(fe, RTL_FE_DUAL_SEL_FMR, index,
 					   words);
@@ -1197,6 +1259,12 @@ int rtl_fe_dual_fmr_write(struct rtl_fe *fe, unsigned int index,
 	}
 	mutex_unlock(&t->lock);
 	return ret;
+}
+
+int rtl_fe_dual_fmr_write(struct rtl_fe *fe, unsigned int index,
+			  const u32 words[RTL_FE_DUAL_WORDS])
+{
+	return rtl_fe_dual_fmr_write_guarded(fe, index, words, false);
 }
 
 int rtl_fe_dual_fmr_read(struct rtl_fe *fe, unsigned int index,
@@ -1253,13 +1321,14 @@ static int rtl_fe_dual_program(struct rtl_fe *fe, unsigned int type,
 	return 0;
 
 drop_both:
-	rtl_fe_dual_table_free(fe, t->content, t->content_slot,
-			       RTL_FE_DUAL_CONTENT_ENTRIES, content_index,
-			       RTL_FE_DUAL_SEL_CONTENT, false);
+	rtl_fe_dual_control_release(fe, control_index, true);
+	rtl_fe_dual_content_release(fe, content_index, true);
+	return ret;
+
 drop_control:
 	rtl_fe_dual_table_free(fe, t->control, t->control_slot,
 			       RTL_FE_DUAL_CONTROL_ENTRIES, control_index,
-			       RTL_FE_DUAL_SEL_CONTROL, false);
+			       RTL_FE_DUAL_SEL_CONTROL, false, false);
 	return ret;
 }
 
@@ -1423,12 +1492,26 @@ static int rtl_fe_tunnel_build_words(struct rtl_fe *fe,
 {
 	struct rtl_fe_dual_control profile;
 	struct rtl_fe_tunnel *t = fe ? fe->tunnel : NULL;
+	bool sixrd_remap = false;
+	u8 sixrd_pre_len = 0;
+	u8 sixrd_suf_bit = RTL_FE_DUAL_6RD_SUF_STR_BIT;
+	u8 mapt_pre_len_bits = 64;
+	u8 mapt_drf_ver = 0;
 
 	memset(content_words, 0, RTL_FE_DUAL_BYTES);
 	if (content_words2)
 		memset(content_words2, 0, RTL_FE_DUAL_BYTES);
 	if (two_slots)
 		*two_slots = false;
+	if (t) {
+		mutex_lock(&t->lock);
+		sixrd_remap = t->sixrd_dip_remap;
+		sixrd_pre_len = t->sixrd_pre_len;
+		sixrd_suf_bit = t->sixrd_suf_bit;
+		mapt_pre_len_bits = t->mapt_pre_len_bits;
+		mapt_drf_ver = t->mapt_drf_ver;
+		mutex_unlock(&t->lock);
+	}
 
 	switch (key->type) {
 	case RTL_FE_DUAL_TYPE_IP4INIP6:
@@ -1451,9 +1534,9 @@ static int rtl_fe_tunnel_build_words(struct rtl_fe *fe,
 		return 0;
 	case RTL_FE_DUAL_TYPE_6RD:
 		rtl_fe_dual_control_preset_6rd(&profile);
-		if (t && t->sixrd_dip_remap) {
-			profile.sixrd_dip_pre_len = t->sixrd_pre_len & 0x1f;
-			profile.sixrd_dip_suf_str_bit = t->sixrd_suf_bit & 0x3f;
+		if (sixrd_remap) {
+			profile.sixrd_dip_pre_len = sixrd_pre_len & 0x1f;
+			profile.sixrd_dip_suf_str_bit = sixrd_suf_bit & 0x3f;
 		}
 		rtl_fe_dual_control_pack(control_words, &profile);
 		if (!key->decap) {
@@ -1467,9 +1550,8 @@ static int rtl_fe_tunnel_build_words(struct rtl_fe *fe,
 		}
 		return 0;
 	case RTL_FE_DUAL_TYPE_MAPT:
-		rtl_fe_dual_control_preset_mapt_ex(
-			&profile, t ? t->mapt_pre_len_bits : 64,
-			t ? t->mapt_drf_ver : 0);
+		rtl_fe_dual_control_preset_mapt_ex(&profile, mapt_pre_len_bits,
+						   mapt_drf_ver);
 		rtl_fe_dual_control_pack(control_words, &profile);
 		if (!key->decap) {
 			content_words[0] = RTL_FE_DUAL_DSLITE_WORD0;
@@ -1583,7 +1665,8 @@ static bool rtl_fe_tunnel_phys_busy_locked(const struct rtl_fe_tunnel *t,
 		return false;
 
 	slot = phys - RTL_FE_EIF_ALIAS_BASE;
-	return t->sessions[slot].active ||
+	return test_bit(slot, t->control) ||
+	       t->sessions[slot].active ||
 	       t->eif[phys].used ||
 	       t->eif[RTL_FE_DUAL_HASH_EIF_BASE + slot].used ||
 	       t->eif[RTL_FE_DUAL_ALT_EIF_BASE + slot].used;
@@ -1654,6 +1737,9 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 	u32 control_words[RTL_FE_DUAL_WORDS];
 	u32 content_words[RTL_FE_DUAL_WORDS];
 	u32 content_words2[RTL_FE_DUAL_WORDS];
+	bool control_dirty = false;
+	bool content_dirty = false;
+	bool content2_dirty = false;
 	bool two_slots = false;
 	unsigned int i, phys, cls_slot = 0, cls_index = 0;
 	struct rtl_fe_tunnel *t;
@@ -1680,6 +1766,8 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 	for (i = 0; i < RTL_FE_DUAL_CONTROL_ENTRIES; i++) {
 		struct rtl_fe_tunnel_session *s = &t->sessions[i];
 
+		if (s->cls_teardown)
+			continue;
 		if (!rtl_fe_tunnel_session_match(s, key, addr_len))
 			continue;
 		if (s->refs == (unsigned int)-1) {
@@ -1743,7 +1831,6 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 		t->content_slot[i + 1].type = key->type;
 	}
 
-	t->sessions[i].active = true;
 	t->sessions[i].decap = key->decap;
 	t->sessions[i].two_slot_content = two_slots;
 	t->sessions[i].type = key->type;
@@ -1763,6 +1850,7 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 	t->sessions[i].cls_profile = key->cls_profile;
 	t->sessions[i].cls_index = cls_index;
 	t->sessions[i].cls_active = false;
+	t->sessions[i].cls_teardown = false;
 	t->sessions[i].param_hash = key->param_hash;
 	memcpy(t->sessions[i].src, key->src, addr_len);
 	memcpy(t->sessions[i].dst, key->dst, addr_len);
@@ -1777,17 +1865,20 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 		goto err_free_eif;
 	}
 
+	control_dirty = true;
 	ret = rtl_fe_dual_control_write(fe, i, control_words);
 	if (ret)
-		goto err_clear_ctrl;
+		goto err_rollback;
 
+	content_dirty = true;
 	ret = rtl_fe_dual_content_write(fe, i, content_words);
 	if (ret)
-		goto err_clear_ctrl;
+		goto err_rollback;
 	if (two_slots) {
+		content2_dirty = true;
 		ret = rtl_fe_dual_content_write(fe, i + 1, content_words2);
 		if (ret)
-			goto err_clear_ctrl;
+			goto err_rollback;
 	}
 
 	if (!key->decap && (key->type == RTL_FE_DUAL_TYPE_L2TP ||
@@ -1804,6 +1895,10 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 		}
 	}
 
+	mutex_lock(&t->lock);
+	t->sessions[i].active = true;
+	mutex_unlock(&t->lock);
+
 	binding->dual_index = i;
 	binding->hash_eif = RTL_FE_DUAL_HASH_EIF_BASE + i;
 	binding->phys_eif = phys;
@@ -1811,24 +1906,30 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 	binding->need_cls_program = key->decap;
 	return 0;
 
-err_clear_ctrl:
-	rtl_fe_dual_control_free(fe, i);
+err_rollback:
+	if (control_dirty && !rtl_fe_dual_control_release(fe, i, true))
+		control_dirty = false;
+	if (content_dirty && !rtl_fe_dual_content_release(fe, i, true))
+		content_dirty = false;
+	if (content2_dirty &&
+	    !rtl_fe_dual_content_release(fe, i + 1, true))
+		content2_dirty = false;
 err_free_eif:
 	rtl_fe_eif_free(fe, RTL_FE_DUAL_HASH_EIF_BASE + i);
 err_unreserve:
 	mutex_lock(&t->lock);
-	if (test_bit(i, t->control) &&
+	if (!control_dirty && test_bit(i, t->control) &&
 	    t->control_slot[i].owner == RTL_FE_DUAL_OWNER_FLOW) {
 		__clear_bit(i, t->control);
 		t->control_slot[i].owner = RTL_FE_DUAL_OWNER_NONE;
 		t->control_slot[i].type = RTL_FE_DUAL_TYPE_NONE;
 	}
-	if (test_bit(i, t->content)) {
+	if (!content_dirty && test_bit(i, t->content)) {
 		__clear_bit(i, t->content);
 		t->content_slot[i].owner = RTL_FE_DUAL_OWNER_NONE;
 		t->content_slot[i].type = RTL_FE_DUAL_TYPE_NONE;
 	}
-	if (two_slots && test_bit(i + 1, t->content)) {
+	if (!content2_dirty && two_slots && test_bit(i + 1, t->content)) {
 		__clear_bit(i + 1, t->content);
 		t->content_slot[i + 1].owner = RTL_FE_DUAL_OWNER_NONE;
 		t->content_slot[i + 1].type = RTL_FE_DUAL_TYPE_NONE;
@@ -1854,6 +1955,10 @@ int rtl_fe_tunnel_flow_mark_cls(struct rtl_fe *fe, unsigned int dual_index)
 	if (!t->sessions[dual_index].active) {
 		mutex_unlock(&t->lock);
 		return -ENOENT;
+	}
+	if (t->sessions[dual_index].cls_teardown) {
+		mutex_unlock(&t->lock);
+		return -EBUSY;
 	}
 	t->sessions[dual_index].cls_active = true;
 	mutex_unlock(&t->lock);
@@ -1891,7 +1996,6 @@ void rtl_fe_tunnel_flow_cls_cleared(struct rtl_fe *fe, unsigned int dual_index)
 {
 	struct rtl_fe_tunnel *t;
 	struct rtl_fe_tunnel_session *s;
-	unsigned int cls_slot;
 
 	if (!fe || !fe->tunnel || dual_index >= RTL_FE_DUAL_CONTROL_ENTRIES)
 		return;
@@ -1900,10 +2004,7 @@ void rtl_fe_tunnel_flow_cls_cleared(struct rtl_fe *fe, unsigned int dual_index)
 	mutex_lock(&t->lock);
 	s = &t->sessions[dual_index];
 	if (s->active && s->cls_active) {
-		cls_slot = (s->cls_index % RTL_FE_CLS_KEY_PROFILE_ENTRIES) / 2;
-		if (s->cls_profile < RTL_FE_DUAL_CLS_PROFILES &&
-		    cls_slot < RTL_FE_DUAL_CLS_PAIR_SLOTS)
-			__clear_bit(cls_slot, t->cls_pairs[s->cls_profile]);
+		s->cls_teardown = true;
 		s->cls_active = false;
 	}
 	mutex_unlock(&t->lock);
@@ -2057,8 +2158,10 @@ int rtl_fe_tunnel_vxlan_dport_ensure(struct rtl_fe *fe, u16 dport)
 		    t->vxlan_dports[i] == RTL_FE_L3PP_VXLAN_DPORT_DFT)
 			slot = i;
 	}
-	if (slot < 0)
-		slot = RTL_FE_L3PP_VXLAN_DPORT_SLOTS - 1;
+	if (slot < 0) {
+		mutex_unlock(&t->lock);
+		return -ENOSPC;
+	}
 	t->vxlan_dports[slot] = dport;
 	rtl_fe_vxlan_write_dports_locked(fe);
 	mutex_unlock(&t->lock);
@@ -2184,12 +2287,15 @@ static int rtl_fe_dual_show(struct seq_file *s, void *unused)
 	struct rtl_fe *fe = s->private;
 	struct rtl_fe_tunnel *t = fe->tunnel;
 	u32 words[RTL_FE_DUAL_WORDS];
-	char line[RTL_FE_DUAL_LAST_LEN];
+	char *line;
 	unsigned int i, p, refs;
 	int ret;
 
 	if (!t)
 		return -ENODEV;
+	line = kmalloc(RTL_FE_DUAL_LAST_LEN, GFP_KERNEL);
+	if (!line)
+		return -ENOMEM;
 
 	mutex_lock(&t->lock);
 	seq_printf(s, "ready=%u dual_hdr=%u ecn_check=%u 6rd_remap=%u(pre=%u,suf=%u) mapt=(pre=%u,fmr=%u,drf=%u) vxlan_sport=%u..%u vxlan_dport0=%u last: %s\n",
@@ -2234,7 +2340,7 @@ static int rtl_fe_dual_show(struct seq_file *s, void *unused)
 			seq_printf(s, "content %u read failed: %d\n", i, ret);
 			continue;
 		}
-		rtl_fe_dual_format_content(line, sizeof(line), i,
+		rtl_fe_dual_format_content(line, RTL_FE_DUAL_LAST_LEN, i,
 					   &t->content_slot[i], words);
 		seq_puts(s, line);
 	}
@@ -2247,7 +2353,7 @@ static int rtl_fe_dual_show(struct seq_file *s, void *unused)
 			seq_printf(s, "control %u read failed: %d\n", i, ret);
 			continue;
 		}
-		rtl_fe_dual_format_control(line, sizeof(line), i,
+		rtl_fe_dual_format_control(line, RTL_FE_DUAL_LAST_LEN, i,
 					   &t->control_slot[i], words);
 		seq_puts(s, line);
 	}
@@ -2259,7 +2365,7 @@ static int rtl_fe_dual_show(struct seq_file *s, void *unused)
 			seq_printf(s, "fmr %u read failed: %d\n", i, ret);
 			continue;
 		}
-		rtl_fe_dual_format_fmr(line, sizeof(line), i,
+		rtl_fe_dual_format_fmr(line, RTL_FE_DUAL_LAST_LEN, i,
 				       &t->fmr_slot[i], words);
 		seq_puts(s, line);
 	}
@@ -2289,6 +2395,7 @@ static int rtl_fe_dual_show(struct seq_file *s, void *unused)
 		seq_putc(s, '\n');
 	}
 	mutex_unlock(&t->lock);
+	kfree(line);
 	return 0;
 }
 
@@ -2349,30 +2456,29 @@ static int rtl_fe_dual_parse_type(const char *token, unsigned int *type)
 	return -EINVAL;
 }
 
-/* Usage, one command per write (the read side dumps the three tables and the
- * software EIF alias arbitration state):
- *
- *   content-alloc / content-free <idx>
- *   control-alloc / control-free <idx>
- *   fmr-alloc / fmr-free <idx>
- *   control-set <idx> <DS-Lite|6RD|MAP-T>   measured Control literal set
- *   control-raw <idx> <w0> .. <w15>         raw Control words
- *   control-get <idx>                       read back and decode one entry
- *   content-raw <idx> <128 hex digits>      raw 64-byte Content entry,
- *                                           eight digits per word, word0 first
- *   content-get <idx>
- *   fmr-set <idx> <prefix_hi> <prefix_lo> <word2>
- *   fmr-get <idx>
- *   eif <hash>                              hash index -> physical EIF row
- *   eif-alloc <hash> <param>                software alias arbitration
- *   eif-free <hash>
- *
- * Every index is bounds checked; Content hex must be exactly 128 digits and
- * FMR word2 may only use bits 16:0.  Nothing writes outside its table.
- * content-free/control-free/fmr-free clear the hardware entry first (Content
- * and Control to zero, FMR to 0xffffffff) unless clear_on_free=0; the DS-Lite
- * and 6RD flow parser is only active when the dual_hdr module parameter is set.
- */
+static int rtl_fe_dual_parse_6rd_args(char **cursor, unsigned int *pre,
+				      bool *have_pre, unsigned int *suf,
+				      bool *have_suf)
+{
+	char *token;
+
+	token = rtl_fe_dual_token(cursor);
+	if (!token)
+		return 0;
+	if (kstrtouint(token, 0, pre) || *pre > 31)
+		return -EINVAL;
+	*have_pre = true;
+	token = rtl_fe_dual_token(cursor);
+	if (!token)
+		return 0;
+	if (kstrtouint(token, 0, suf) || *suf > 63)
+		return -EINVAL;
+	*have_suf = true;
+	if (rtl_fe_dual_token(cursor))
+		return -EINVAL;
+	return 0;
+}
+
 static ssize_t rtl_fe_dual_debugfs_write(struct file *file,
 					 const char __user *ubuf,
 					 size_t count, loff_t *ppos)
@@ -2435,7 +2541,10 @@ static ssize_t rtl_fe_dual_debugfs_write(struct file *file,
 	if (sysfs_streq(cmd, "content-free")) {
 		if (rtl_fe_dual_token(&cursor))
 			return -EINVAL;
-		ret = rtl_fe_dual_content_free(fe, index);
+		ret = rtl_fe_dual_table_free(fe, t->content, t->content_slot,
+					     RTL_FE_DUAL_CONTENT_ENTRIES, index,
+					     RTL_FE_DUAL_SEL_CONTENT,
+					     rtl_fe_dual_clear_on_free, true);
 		if (ret)
 			goto failed;
 		mutex_lock(&t->lock);
@@ -2448,7 +2557,10 @@ static ssize_t rtl_fe_dual_debugfs_write(struct file *file,
 	if (sysfs_streq(cmd, "control-free")) {
 		if (rtl_fe_dual_token(&cursor))
 			return -EINVAL;
-		ret = rtl_fe_dual_control_free(fe, index);
+		ret = rtl_fe_dual_table_free(fe, t->control, t->control_slot,
+					     RTL_FE_DUAL_CONTROL_ENTRIES, index,
+					     RTL_FE_DUAL_SEL_CONTROL,
+					     rtl_fe_dual_clear_on_free, true);
 		if (ret)
 			goto failed;
 		mutex_lock(&t->lock);
@@ -2461,7 +2573,10 @@ static ssize_t rtl_fe_dual_debugfs_write(struct file *file,
 	if (sysfs_streq(cmd, "fmr-free")) {
 		if (rtl_fe_dual_token(&cursor))
 			return -EINVAL;
-		ret = rtl_fe_dual_fmr_free(fe, index);
+		ret = rtl_fe_dual_table_free(fe, t->fmr, t->fmr_slot,
+					     RTL_FE_DUAL_FMR_ENTRIES, index,
+					     RTL_FE_DUAL_SEL_FMR,
+					     rtl_fe_dual_clear_on_free, true);
 		if (ret)
 			goto failed;
 		mutex_lock(&t->lock);
@@ -2519,7 +2634,7 @@ static ssize_t rtl_fe_dual_debugfs_write(struct file *file,
 		ret = rtl_fe_dual_parse_hex(token, words);
 		if (ret)
 			goto failed;
-		ret = rtl_fe_dual_content_write(fe, index, words);
+		ret = rtl_fe_dual_content_write_guarded(fe, index, words, true);
 		if (ret)
 			goto failed;
 		mutex_lock(&t->lock);
@@ -2537,7 +2652,10 @@ static ssize_t rtl_fe_dual_debugfs_write(struct file *file,
 		}
 		if (rtl_fe_dual_token(&cursor))
 			return -EINVAL;
-		ret = rtl_fe_dual_control_write(fe, index, words);
+		ret = rtl_fe_dual_table_write(fe, t->control, t->control_slot,
+					      RTL_FE_DUAL_CONTROL_ENTRIES,
+					      index, RTL_FE_DUAL_SEL_CONTROL,
+					      words, true);
 		if (ret)
 			goto failed;
 		mutex_lock(&t->lock);
@@ -2554,7 +2672,8 @@ static ssize_t rtl_fe_dual_debugfs_write(struct file *file,
 		ret = rtl_fe_dual_parse_type(token, &type);
 		if (ret)
 			goto failed;
-		ret = rtl_fe_dual_control_set_type(fe, index, type);
+		ret = rtl_fe_dual_control_set_type_guarded(fe, index, type,
+							   true);
 		if (ret)
 			goto failed;
 		mutex_lock(&t->lock);
@@ -2582,7 +2701,7 @@ static ssize_t rtl_fe_dual_debugfs_write(struct file *file,
 		words[0] = prefix_lo;
 		words[1] = prefix_hi;
 		words[2] = word2;
-		ret = rtl_fe_dual_fmr_write(fe, index, words);
+		ret = rtl_fe_dual_fmr_write_guarded(fe, index, words, true);
 		if (ret)
 			goto failed;
 		mutex_lock(&t->lock);
@@ -2610,7 +2729,7 @@ static ssize_t rtl_fe_dual_debugfs_write(struct file *file,
 	if (sysfs_streq(cmd, "eif-free")) {
 		if (rtl_fe_dual_token(&cursor))
 			return -EINVAL;
-		ret = rtl_fe_eif_free(fe, index);
+		ret = rtl_fe_eif_free_guarded(fe, index, true);
 		if (ret)
 			goto failed;
 		mutex_lock(&t->lock);
@@ -2679,21 +2798,19 @@ static ssize_t rtl_fe_dual_debugfs_write(struct file *file,
 	}
 
 	if (sysfs_streq(cmd, "6rd-remap")) {
-		unsigned int pre = t->sixrd_pre_len, suf = t->sixrd_suf_bit;
+		unsigned int pre = 0, suf = 0;
+		bool have_pre = false, have_suf = false;
 
 		if (index > 1)
 			return -EINVAL;
-		token = rtl_fe_dual_token(&cursor);
-		if (token) {
-			if (kstrtouint(token, 0, &pre) || pre > 31)
-				return -EINVAL;
-			token = rtl_fe_dual_token(&cursor);
-			if (token && (kstrtouint(token, 0, &suf) || suf > 63))
-				return -EINVAL;
-			if (rtl_fe_dual_token(&cursor))
-				return -EINVAL;
-		}
+		if (rtl_fe_dual_parse_6rd_args(&cursor, &pre, &have_pre,
+					       &suf, &have_suf))
+			return -EINVAL;
 		mutex_lock(&t->lock);
+		if (!have_pre)
+			pre = t->sixrd_pre_len;
+		if (!have_suf)
+			suf = t->sixrd_suf_bit;
 		t->sixrd_dip_remap = !!index;
 		t->sixrd_pre_len = pre;
 		t->sixrd_suf_bit = suf;

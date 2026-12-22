@@ -145,7 +145,7 @@ netdev_tx_t rtl_oam_transmit(struct sk_buff *skb, struct net_device *dev)
 	    skb->len < sizeof(ethernet) || skb->len > RTL_EPON_MAX_FRAME_BYTES ||
 	    skb_copy_bits(skb, 0, ethernet, sizeof(ethernet)) ||
 	    !rtl_oam_is_frame(ethernet, sizeof(ethernet))) {
-		dev->stats.tx_dropped++;
+		DEV_STATS_INC(dev, tx_dropped);
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
@@ -164,6 +164,8 @@ void rtl_oam_netlink_receive(struct sk_buff *skb)
 	struct sk_buff *tx;
 	unsigned int llid;
 
+	if (!netlink_capable(skb, CAP_NET_ADMIN))
+		return;
 	if (skb->len < NLMSG_HDRLEN || !pskb_may_pull(skb, NLMSG_HDRLEN))
 		return;
 	nlh = nlmsg_hdr(skb);
@@ -172,7 +174,7 @@ void rtl_oam_netlink_receive(struct sk_buff *skb)
 	    !pskb_may_pull(skb, nlh->nlmsg_len))
 		return;
 	msg = nlmsg_data(nlh);
-	if (msg->type != 2 || msg->length > 1522 ||
+	if (msg->type != 2 || msg->length < 15 || msg->length > 1522 ||
 	    nlh->nlmsg_len - NLMSG_HDRLEN - sizeof(*msg) < msg->length)
 		return;
 	llid = msg->llid & 31;
@@ -190,14 +192,17 @@ void rtl_oam_netlink_receive(struct sk_buff *skb)
 		dev_put(dev);
 		return;
 	}
-	tx = alloc_skb(msg->length, GFP_ATOMIC);
+	tx = alloc_skb(LL_RESERVED_SPACE(dev) + msg->length, GFP_ATOMIC);
 	if (!tx) {
 		dev_put(dev);
 		return;
 	}
+	skb_reserve(tx, LL_RESERVED_SPACE(dev));
 	skb_put_data(tx, msg->data, msg->length);
 	tx->dev = dev;
-	tx->protocol = htons(ETH_P_8021Q);
+	skb_reset_mac_header(tx);
+	skb_reset_network_header(tx);
+	tx->protocol = htons(ETH_P_SLOW);
 	dev_queue_xmit(tx);
 	dev_put(dev);
 }
@@ -229,8 +234,8 @@ void rtl_oam_receive(struct rtl9617c_ni_endpoint *endpoint, struct napi_struct *
 			drop_owner = dev;
 		if (!dev || !netif_running(dev) || !netif_carrier_ok(dev) || skb->len < ETH_HLEN)
 			goto drop;
-		dev->stats.rx_packets++;
-		dev->stats.rx_bytes += skb->len;
+		DEV_STATS_INC(dev, rx_packets);
+		DEV_STATS_ADD(dev, rx_bytes, skb->len);
 		skb->protocol = eth_type_trans(skb, dev);
 		napi_gro_receive(napi, skb);
 		return;
@@ -250,13 +255,13 @@ void rtl_oam_receive(struct rtl9617c_ni_endpoint *endpoint, struct napi_struct *
 	pon_event(pon, PON_EV_OAM_RX, llid, skb->len, source);
 	skb_pull(skb, offset);
 	skb->priority = llid << 16 | 7;
-	dev->stats.rx_packets++;
-	dev->stats.rx_bytes += skb->len;
+	DEV_STATS_INC(dev, rx_packets);
+	DEV_STATS_ADD(dev, rx_bytes, skb->len);
 	skb->protocol = eth_type_trans(skb, dev);
 	napi_gro_receive(napi, skb);
 	return;
 drop:
-	drop_owner->stats.rx_dropped++;
+	DEV_STATS_INC(drop_owner, rx_dropped);
 	dev_kfree_skb_any(skb);
 }
 
@@ -296,6 +301,9 @@ void rtl_oam_update_features(struct rtl9617c_ni_endpoint *endpoint)
 		netif_set_tso_max_segs(dev, MAX_SKB_FRAGS + 1);
 		dev->wanted_features =
 			(dev->wanted_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) |
+			wanted;
+		dev->vlan_features =
+			(dev->vlan_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) |
 			wanted;
 		netdev_update_features(dev);
 	}

@@ -23,7 +23,7 @@ diff --git a/net/bridge/br_fdb.c b/net/bridge/br_fdb.c
 index b601245ad..be618eb53 100644
 --- a/net/bridge/br_fdb.c
 +++ b/net/bridge/br_fdb.c
-@@ -260,6 +260,30 @@ struct net_device *br_fdb_find_port(const struct net_device *br_dev,
+@@ -260,6 +260,33 @@ struct net_device *br_fdb_find_port(const struct net_device *br_dev,
  }
  EXPORT_SYMBOL_GPL(br_fdb_find_port);
  
@@ -42,7 +42,10 @@ index b601245ad..be618eb53 100644
 +		fdb = br_fdb_find_rcu(port->br, addr, vid);
 +		if (fdb && br_fdb_dst_port(fdb) == port) {
 +			WRITE_ONCE(fdb->used, jiffies);
-+			if (source)
++			if (source && !test_bit(BR_FDB_STATIC, &fdb->flags) &&
++			    (port->flags & BR_LEARNING) &&
++			    (port->state == BR_STATE_LEARNING ||
++			     port->state == BR_STATE_FORWARDING))
 +				WRITE_ONCE(fdb->updated, jiffies);
 +		}
 +	}

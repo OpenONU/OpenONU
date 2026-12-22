@@ -36,11 +36,14 @@ static int rtl_omci_session_key(void *context,
 		for (i = 0; i < 16; i++) msk[i] = supplied_msk[i];
 	else
 		ret = cmac(context, root, registration, 36, msk);
-	if (ret) return ret;
+	if (ret) goto out;
 	for (i = 0; i < 8; i++) { message[i] = serial[i]; message[i + 8] = tag[i]; }
 	for (i = 0; i < 8; i++) message[i + 16] = "SessionK"[i];
 	ret = cmac(context, msk, message, 24, result);
+out:
+	memzero_explicit(root, sizeof(root));
 	memzero_explicit(msk, sizeof(msk));
+	memzero_explicit(message, sizeof(message));
 	return ret;
 }
 
@@ -70,7 +73,7 @@ static int rtl_xgpon_generate_data_key(struct rtl9617c_pon *pon, unsigned int in
 {
 	const struct rtl_dq_io io = {pon, key_read, key_write, NULL};
 	static const u8 name_suffix[16] = "3141592653589793";
-	struct aes_enckey aes;
+	struct aes_enckey aes = {};
 	u8 key[16], name[32];
 	int ret;
 
@@ -95,10 +98,12 @@ out:
 int rtl_pon_xgpon_ack_update(struct rtl9617c_pon *pon)
 {
 	const struct rtl_dq_io io = {pon, key_read, key_write, NULL};
+	unsigned int onu_id = pon->xgpon_omcc_ready ? pon->xgpon_omcc_id :
+		(readl(pon->mac + RTL_XGTC_412C) & 0xffff);
 
 	lockdep_assert_held(&pon->lock);
 	return rtl_xgpon_ack_no_message(&io, pon->omci_kdf, rtl_omci_cmac,
-		pon->xgpon_ploam_ik, readl(pon->mac + RTL_XGTC_412C) & 0xffff);
+		pon->xgpon_ploam_ik, onu_id);
 }
 
 int rtl_pon_xgpon_omci_key(struct rtl9617c_pon *pon, const u8 tag[8])
@@ -163,22 +168,33 @@ ssize_t rtl_pon_omci_master_key(struct rtl9617c_pon *pon, const char *buf, size_
 
 	if (count != 32) return -EMSGSIZE;
 	ret = hex2bin(master, buf, 16);
-	if (ret) return ret;
+	if (ret) {
+		memzero_explicit(master, sizeof(master));
+		return ret;
+	}
 	mutex_lock(&pon->control_lock);
 	mutex_lock(&pon->lock);
 	memcpy(pon->omci_master_key, master, 16);
 	pon->omci_master_key_valid = true;
 	ret = 0;
 	if (pon->mode == RTL_PON_XGPON || pon->mode == RTL_PON_XGSPON) {
-		memcpy(tag, pon->xgpon_tag, 8);
+		bool key_ready;
+
 		spin_lock_bh(&pon->omci_key_lock);
-		pon->xgpon_key_ready = false;
+		key_ready = pon->xgpon_key_ready;
+		if (key_ready)
+			pon->xgpon_key_ready = false;
 		spin_unlock_bh(&pon->omci_key_lock);
-		ret = rtl_pon_xgpon_omci_key(pon, tag);
+		if (key_ready && pon->mac_prepared &&
+		    rtl_pon_xgtc_mac_ready(pon)) {
+			memcpy(tag, pon->xgpon_tag, 8);
+			ret = rtl_pon_xgpon_omci_key(pon, tag);
+		}
 	}
 	mutex_unlock(&pon->lock);
 	mutex_unlock(&pon->control_lock);
 	memzero_explicit(master, sizeof(master));
+	memzero_explicit(tag, sizeof(tag));
 	return ret ? ret : count;
 }
 
@@ -221,13 +237,14 @@ error:
 	}
 	if (interrupts & BIT(6)) pon->xgpon_key_tk5++;
 	if (ret) pon->xgpon_activation_error = ret;
+	memzero_explicit(message, sizeof(message));
 }
 
 ssize_t rtl_pon_omci_broadcast_key(struct rtl9617c_pon *pon, const char *buf, size_t count)
 {
 	const struct rtl_dq_io io = {pon, key_read, key_write, NULL};
 	const u8 *row = (const u8 *)buf;
-	struct aes_key aes;
+	struct aes_key aes = {};
 	u8 key[16] = {};
 	unsigned int operation, slot;
 	int ret = 0;
@@ -238,6 +255,10 @@ ssize_t rtl_pon_omci_broadcast_key(struct rtl9617c_pon *pon, const char *buf, si
 	mutex_lock(&pon->control_lock);
 	mutex_lock(&pon->lock);
 	if (pon->mode != RTL_PON_XGPON && pon->mode != RTL_PON_XGSPON) { ret = -EOPNOTSUPP; goto out; }
+	if (!pon->mac_prepared || !rtl_pon_xgtc_mac_ready(pon)) {
+		ret = -EAGAIN;
+		goto out;
+	}
 	if (!operation) {
 		if (!pon->xgpon_key_ready) { ret = -ENOKEY; goto out; }
 		ret = aes_preparekey(&aes, pon->xgpon_kek, 16);
@@ -274,6 +295,7 @@ int rtl_omci_mic(struct rtl9617c_pon *pon, u8 direction, const u8 *data, unsigne
 	}
 	spin_unlock_bh(&pon->omci_key_lock);
 	shash_desc_zero(desc);
+	memzero_explicit(result, sizeof(result));
 	return ret;
 }
 
@@ -301,12 +323,24 @@ void rtl_pon_dying_gasp_prepare(struct rtl9617c_pon *pon)
 		[8] = 1, [39] = 1, [43] = 0x28};
 	struct sk_buff *packet;
 	unsigned long flags;
+	u32 state;
 	int ret;
 
 	lockdep_assert_held(&pon->lock);
-	if (!pon->dying_gasp_registered || !netif_running(pon->omci_device) ||
-	    !pon->xgpon_omcc_ready || !pon->xgpon_key_ready ||
-	    (readl(pon->mac + RTL_XGTC_4D30) & 7) != 3)
+	if (!pon->dying_gasp_registered)
+		return;
+	if ((pon->mode != RTL_PON_XGPON && pon->mode != RTL_PON_XGSPON) ||
+	    !rtl_pon_xgtc_mac_ready(pon) || !netif_running(pon->omci_device) ||
+	    !pon->xgpon_omcc_ready || !pon->xgpon_key_ready) {
+		rtl_pon_dying_gasp_stop(pon);
+		return;
+	}
+	state = readl(pon->mac + RTL_XGTC_4D30) & 7;
+	if (state != 3 && state != 4) {
+		rtl_pon_dying_gasp_stop(pon);
+		return;
+	}
+	if (state != 3)
 		return;
 	spin_lock_irqsave(&pon->dying_gasp_lock, flags);
 	if (pon->dying_gasp_packet || pon->dying_gasp_sent) {
@@ -356,6 +390,7 @@ static irqreturn_t rtl_pon_dying_gasp_irq(int irq, void *data)
 	packet = pon->dying_gasp_packet;
 	pon->dying_gasp_packet = NULL;
 	pon->dying_gasp_sent = true;
+	spin_unlock_irqrestore(&pon->dying_gasp_lock, flags);
 	if (packet) {
 		ret = rtl9617c_ni_transmit(pon->ni_dev, pon->omci_device, packet, &frame);
 		if (ret == NETDEV_TX_BUSY) {
@@ -365,7 +400,6 @@ static irqreturn_t rtl_pon_dying_gasp_irq(int irq, void *data)
 			pon->dying_gasp_tx++;
 		}
 	}
-	spin_unlock_irqrestore(&pon->dying_gasp_lock, flags);
 	return IRQ_HANDLED;
 }
 
@@ -381,8 +415,8 @@ int rtl_pon_dying_gasp_init(struct rtl9617c_pon *pon, struct platform_device *pd
 	if (pon->dying_gasp_irq < 0)
 		return pon->dying_gasp_irq;
 	writel(0, pon->dying_gasp + 4);
-	ret = devm_request_irq(pon->dev, pon->dying_gasp_irq, rtl_pon_dying_gasp_irq,
-		0, "rtl9617c-pon-dying-gasp", pon);
+	ret = devm_request_threaded_irq(pon->dev, pon->dying_gasp_irq, NULL,
+		rtl_pon_dying_gasp_irq, IRQF_ONESHOT, "rtl9617c-pon-dying-gasp", pon);
 	if (!ret)
 		pon->dying_gasp_registered = true;
 	return ret;

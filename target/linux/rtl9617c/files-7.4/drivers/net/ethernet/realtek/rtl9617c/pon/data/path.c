@@ -61,11 +61,16 @@ void rtl_pon_itu_carrier(struct rtl9617c_pon *pon)
 int rtl_pon_itu_paths_invalidate(struct rtl9617c_pon *pon, enum rtl_pon_mode mode)
 {
 	static const struct rtl_itu_paths empty;
+	struct rtl_itu_path_state *old;
 	struct net_device *dev = rcu_access_pointer(pon->data_devices[0]);
 	int ret = 0;
 
 	lockdep_assert_held(&pon->lock);
-	pon->itu_paths_ready = false;
+	old = rcu_replace_pointer(pon->itu_paths, NULL,
+				  lockdep_is_held(&pon->lock));
+	if (old)
+		kvfree_rcu(old, rcu);
+	WRITE_ONCE(pon->itu_paths_ready, false);
 	pon->itu_path_epoch++;
 	if (dev) {
 		netif_carrier_off(dev);
@@ -76,51 +81,81 @@ int rtl_pon_itu_paths_invalidate(struct rtl9617c_pon *pon, enum rtl_pon_mode mod
 	return ret;
 }
 
-static int path_program(struct rtl9617c_pon *pon, const struct rtl_itu_paths *paths)
+static int path_clear(struct rtl9617c_pon *pon, const struct rtl_dq_io *io)
 {
-	const struct rtl_dq_io io = {pon, path_read, path_write, path_access};
-	u32 queues[8] = {255}, active = 0, alloc[32] = {};
 	unsigned int i, index;
 	bool gpon = pon->mode == RTL_PON_GPON;
 	int ret;
 
+	for (i = 0; i < 8; i++)
+		writel(i ? 0 : 255U, pon->mac + VALID_VOQ0 - i * 4);
+	memset(pon->xgpon_restore_tcont, 0, sizeof(pon->xgpon_restore_tcont));
 	for (index = 1; index < 32; index++) {
-		ret = rtl_itu_puc_schedule(&io, index, 0, (const u8[8]){});
+		ret = rtl_itu_puc_schedule(io, index, 0, (const u8[8]){});
 		if (ret) return ret;
 		if (gpon) {
 			if (!(pon->itu_alloc_valid & BIT(index))) continue;
-			ret = rtl_gpon_tcont_set(&io, pon->itu_alloc_ids[index], 0, false, false, true);
+			ret = rtl_gpon_tcont_set(io, pon->itu_alloc_ids[index], 0, false, false, true);
 			if (ret) return ret;
 			pon->itu_alloc_valid &= ~BIT(index);
 		}
 	}
 	if (!gpon) {
-		/* All business queues are stopped; one stock burst interval covers them. */
 		usleep_range(1000, 1100);
 		for (index = 1; index < 32; index++) {
-			ret = rtl_xgpon_tcont_release(&io, index);
+			ret = rtl_xgpon_tcont_release(io, index);
 			if (ret) return ret;
 		}
 	}
 	if (gpon) for_each_set_bit(index, pon->itu_gpon_gems, 4096) {
-		ret = rtl_gpon_downstream_gem_set(&io, index, 0, false, false, false);
+		ret = rtl_gpon_downstream_gem_set(io, index, 0, false, false, false);
 		if (ret) return ret;
 		__clear_bit(index, pon->itu_gpon_gems);
 	}
 	for (index = 8; index < 256; index++) {
 		if (gpon) {
-			ret = rtl_gpon_upstream_gem_set(&io, index, 0);
+			ret = rtl_gpon_upstream_gem_set(io, index, 0);
 			if (ret) return ret;
 		} else {
-			rtl_xgpon_downstream_gem_set(&io, index, 0, false, false);
-			ret = rtl_xgpon_upstream_gem_set(&io, index, 0, false, false, false);
+			rtl_xgpon_downstream_gem_set(io, index, 0, false, false);
+			ret = rtl_xgpon_upstream_gem_set(io, index, 0, false, false, false);
 			if (ret) return ret;
 		}
 	}
+	return 0;
+}
+
+static void path_rollback(struct rtl9617c_pon *pon)
+{
+	const struct rtl_dq_io io = {pon, path_read, path_write, path_access};
+	unsigned int i;
+
+	path_clear(pon, &io);
+	if (pon->xgpon_restore_pending) {
+		pon->xgpon_puc_saved.valid[0] = 255;
+		for (i = 1; i < 8; i++)
+			pon->xgpon_puc_saved.valid[i] = 0;
+	}
+}
+
+static int path_program(struct rtl9617c_pon *pon, const struct rtl_itu_paths *paths)
+{
+	const struct rtl_dq_io io = {pon, path_read, path_write, path_access};
+	u32 queues[8] = {255}, active = 0, alloc[32] = {};
+	bool downstream_valid[256] = {};
+	unsigned int i, index;
+	bool gpon = pon->mode == RTL_PON_GPON;
+	int ret;
+
+	ret = path_clear(pon, &io);
+	if (ret) return ret;
+	for (i = 0; i < paths->count; i++)
+		if (paths->path[i].downstream_pbits)
+			downstream_valid[paths->path[i].index] = true;
 	for (i = 0; i < paths->count; i++) {
 		const struct rtl_itu_path *path = &paths->path[i];
 		bool upstream = !path->multicast && path->tcont;
-		bool downstream = path->downstream_pbits;
+		bool downstream = downstream_valid[path->index];
 
 		index = path->index;
 		if (upstream && !(active & BIT(path->tcont))) {
@@ -131,9 +166,9 @@ static int path_program(struct rtl9617c_pon *pon, const struct rtl_itu_paths *pa
 			} else {
 				ret = rtl_xgpon_tcont_set(&io, path->tcont, path->alloc_id, true, true);
 			}
-			if (ret) return ret;
+			if (ret) goto rollback;
 			ret = rtl_itu_puc_schedule(&io, path->tcont, 255, paths->weights[path->tcont]);
-			if (ret) return ret;
+			if (ret) goto rollback;
 			queues[path->tcont / 4] |= 255U << ((path->tcont % 4) * 8);
 			active |= BIT(path->tcont);
 			alloc[path->tcont] = path->alloc_id | BIT(24);
@@ -142,22 +177,22 @@ static int path_program(struct rtl9617c_pon *pon, const struct rtl_itu_paths *pa
 			/* GTC keeps PLOAM's AES decision in the hardware table. */
 			__set_bit(path->gem_id, pon->itu_gpon_gems);
 			ret = rtl_gpon_downstream_gem_set(&io, path->gem_id, index, downstream, false, false);
-			if (ret) return ret;
+			if (ret) goto rollback;
 			if (upstream) {
 				ret = rtl_gpon_upstream_gem_set(&io, index, path->gem_id);
-				if (ret) return ret;
+				if (ret) goto rollback;
 			}
 		} else {
 			rtl_xgpon_downstream_gem_set(&io, index, path->gem_id, downstream, path->multicast);
 			ret = rtl_xgpon_upstream_gem_set(&io, index, path->gem_id,
 				upstream, path->encrypted, path->multicast);
-			if (ret) return ret;
+			if (ret) goto rollback;
 		}
 		/* Original GEM add uses its internal index as disabled-policer metadata. */
 		writel((24 << 3) | (7 << 9), pon->mac + PDC_DATA0);
 		writel(index << 4, pon->mac + PDC_DATA1);
 		ret = path_access(pon, 0x9020, 0xc0000000U | index);
-		if (ret) return ret;
+		if (ret) goto rollback;
 	}
 	for (i = 0; i < 8; i++) {
 		if (!gpon && pon->xgpon_restore_pending) {
@@ -170,6 +205,9 @@ static int path_program(struct rtl9617c_pon *pon, const struct rtl_itu_paths *pa
 	if (!gpon)
 		memcpy(pon->xgpon_restore_tcont, alloc, sizeof(alloc));
 	return 0;
+rollback:
+	path_rollback(pon);
+	return ret;
 }
 
 ssize_t rtl_pon_itu_paths_write(struct rtl9617c_pon *pon, const char *buf, size_t count, u64 session)
@@ -294,7 +332,8 @@ ssize_t rtl_pon_itu_paths_write(struct rtl9617c_pon *pon, const char *buf, size_
 	    !memcmp(&old->paths, &state->paths, rtl_itu_paths_bytes(&state->paths)))
 		goto unlock;
 	dev = rcu_access_pointer(pon->data_devices[0]);
-	netif_tx_disable(dev);
+	if (dev)
+		netif_tx_disable(dev);
 	rtl_pon_itu_paths_invalidate(pon, pon->mode);
 	ret = pon->itu_paths_error;
 	if (ret) goto wake;
@@ -302,16 +341,20 @@ ssize_t rtl_pon_itu_paths_write(struct rtl9617c_pon *pon, const char *buf, size_
 	if (ret) goto wake;
 	state->paths.generation = pon->itu_path_epoch;
 	ret = rtl9617c_ni_itu_paths(pon->ni_dev, dev, &state->paths);
-	if (ret) goto wake;
+	if (ret) {
+		path_rollback(pon);
+		goto wake;
+	}
 	old = rcu_replace_pointer(pon->itu_paths, state, lockdep_is_held(&pon->lock));
 	if (old) kvfree_rcu(old, rcu);
 	state = NULL;
-	pon->itu_paths_ready = entries != 0;
+	WRITE_ONCE(pon->itu_paths_ready, entries != 0);
 	rtl_pon_itu_carrier(pon);
 wake:
 	pon_event(pon, PON_EV_ITU_PATHS, (u32)ret, entries, (u32)session);
 	pon->itu_paths_error = ret;
-	if (netif_running(dev)) netif_tx_wake_all_queues(dev);
+	if (dev && netif_running(dev))
+		netif_tx_wake_all_queues(dev);
 unlock:
 	mutex_unlock(&pon->lock);
 	mutex_unlock(&pon->control_lock);
@@ -379,14 +422,12 @@ ssize_t rtl_pon_itu_paths_state(struct rtl9617c_pon *pon, char *buf)
 	return length;
 }
 
-
 static ssize_t itu_paths_write(struct file *file, struct kobject *kobj,
 	const struct bin_attribute *attr, char *buf, loff_t offset, size_t count)
 {
 	return rtl_pon_itu_paths_upload(dev_get_drvdata(kobj_to_dev(kobj)), buf, offset, count);
 }
 BIN_ATTR(itu_paths, 0200, NULL, itu_paths_write, 0);
-
 
 static ssize_t data_path_show(struct device *dev, struct device_attribute *attr, char *buf)
 {

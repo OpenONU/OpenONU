@@ -8,7 +8,6 @@
 #include "fe/fe.h"
 
 #define NI_OAM_PORT			12
-#define NI_OAM_MAP_DEST			12
 #define NI_OAM_ES_SPEED_10G		6
 
 static DEFINE_MUTEX(rtl_ni_tx_hook_lock);
@@ -77,12 +76,16 @@ void rtl_ni_notify_dma_reset(void)
 
 static struct rtl9617c_ni *rtl_ni_from_dev(struct device *dev)
 {
-	return dev_get_drvdata(dev);
+	return dev ? dev_get_drvdata(dev) : NULL;
 }
 
 int rtl9617c_ni_open(struct device *dev)
 {
-	return rtl_ni_engine_get(rtl_ni_from_dev(dev));
+	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
+
+	if (!ni)
+		return -ENODEV;
+	return rtl_ni_engine_get(ni);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_open);
 
@@ -90,6 +93,8 @@ void rtl9617c_ni_close(struct device *dev, struct net_device *owner)
 {
 	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
 
+	if (!ni)
+		return;
 	rtl_fe_flush_port(ni->fe, owner);
 	rtl_ni_engine_put(ni);
 }
@@ -99,7 +104,13 @@ netdev_tx_t rtl9617c_ni_transmit(struct device *dev, struct net_device *owner,
 				 struct sk_buff *skb,
 				 const struct rtl9617c_ni_frame *frame)
 {
-	return rtl_ni_xmit_frame(rtl_ni_from_dev(dev), owner, skb, frame);
+	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
+
+	if (!ni) {
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+	return rtl_ni_xmit_frame(ni, owner, skb, frame, NULL);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_transmit);
 
@@ -108,6 +119,8 @@ int rtl9617c_ni_pon_attach(struct device *dev,
 {
 	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
 
+	if (!ni)
+		return -ENODEV;
 	mutex_lock(&ni->lock);
 	rcu_assign_pointer(ni->pon, endpoint);
 	mutex_unlock(&ni->lock);
@@ -119,6 +132,8 @@ void rtl9617c_ni_pon_detach(struct device *dev)
 {
 	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
 
+	if (!ni)
+		return;
 	mutex_lock(&ni->lock);
 	RCU_INIT_POINTER(ni->pon, NULL);
 	mutex_unlock(&ni->lock);
@@ -147,11 +162,12 @@ u32 rtl9617c_ni_pon_gate(struct device *dev, u32 enabled)
 	unsigned long flags;
 	u32 saved;
 
+	if (!ni)
+		return 0;
 	spin_lock_irqsave(&ni->tx_lock, flags);
 	saved = rtl_ni_read(ni, RTL_QM_ES_CTRL1);
-	rtl_ni_write(ni, RTL_QM_ES_CTRL1,
-		     (saved & ~RTL_QM_ES_CTRL1_PUC_EN) |
-		     FIELD_PREP(RTL_QM_ES_CTRL1_PUC_EN, enabled));
+	rtl_ni_rmw(ni, RTL_QM_ES_CTRL1, RTL_QM_ES_CTRL1_PUC_EN,
+		   FIELD_PREP(RTL_QM_ES_CTRL1_PUC_EN, enabled));
 	rtl_ni_read(ni, RTL_QM_ES_CTRL1);
 	spin_unlock_irqrestore(&ni->tx_lock, flags);
 	return FIELD_GET(RTL_QM_ES_CTRL1_PUC_EN, saved);
@@ -174,32 +190,20 @@ EXPORT_SYMBOL_GPL(rtl9617c_ni_report_configure);
 
 u32 rtl9617c_ni_report_state(struct device *dev)
 {
-	return rtl_ni_read(rtl_ni_from_dev(dev), RTL_TE_CB_VOQ_REPORT_THRSH);
+	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
+
+	if (!ni)
+		return 0;
+	return rtl_ni_read(ni, RTL_TE_CB_VOQ_REPORT_THRSH);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_report_state);
 
 int rtl9617c_ni_oam_configure(struct device *dev)
 {
-	static const unsigned int index[] = {
-		15,
-		15 | RTL_L2FE_ARB_PDPID_MAP_MY_MAC,
-		15 | RTL_L2FE_ARB_PDPID_MAP_POL,
-		15 | RTL_L2FE_ARB_PDPID_MAP_POL | RTL_L2FE_ARB_PDPID_MAP_MY_MAC,
-	};
 	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
-	unsigned int i;
-	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(index); i++) {
-		rtl_ni_write(ni, RTL_L2FE_ARB_PDPID_MAP_TBL_DATA,
-			     FIELD_PREP(RTL_L2FE_ARB_PDPID_MAP_PDPID,
-					NI_OAM_MAP_DEST));
-		ret = rtl_ne_table_write(ni->regs,
-					 RTL_L2FE_ARB_PDPID_MAP_TBL_ACCESS,
-					 index[i]);
-		if (ret)
-			return ret;
-	}
+	if (!ni)
+		return -ENODEV;
 	rtl_ni_write(ni, RTL_L2TM_ES_SCH_CFG0(NI_OAM_PORT),
 		     FIELD_PREP(RTL_L2TM_ES_SCH_VOQ_EN, 0xff) |
 		     FIELD_PREP(RTL_L2TM_ES_SCH_SPEED, NI_OAM_ES_SPEED_10G));
@@ -214,13 +218,19 @@ int rtl9617c_ni_mib_read(struct device *dev, unsigned int port,
 	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
 	int ret;
 
-	if (port >= RTL_NI_GE_PORTS)
+	if (!ni || port >= RTL_NI_PORTS || !READ_ONCE(ni->ports[port]))
 		return -EINVAL;
 
 	mutex_lock(&ni->mib_lock);
-	ret = rtl_ni_mib_update(ni, port);
-	if (!ret)
-		memcpy(counters, ni->mib[port], sizeof(ni->mib[port]));
+	if (port == RTL_NI_PORT_P6) {
+		ret = rtl_ni_mib_p6_pm(ni, counters);
+	} else if (rtl_ni_is_ge(port)) {
+		ret = rtl_ni_mib_update(ni, port);
+		if (!ret)
+			memcpy(counters, ni->mib[port], sizeof(ni->mib[port]));
+	} else {
+		ret = -EINVAL;
+	}
 	mutex_unlock(&ni->mib_lock);
 	return ret;
 }
@@ -245,14 +255,22 @@ EXPORT_SYMBOL_GPL(rtl9617c_ni_port_mib_stats64);
 int rtl9617c_ni_fe_add_port(struct device *dev, struct net_device *netdev,
 			    unsigned int llid)
 {
-	return rtl_fe_add_port(rtl_ni_from_dev(dev)->fe, netdev, RTL_NI_PORT_PON,
+	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
+
+	if (!ni)
+		return -ENODEV;
+	return rtl_fe_add_port(ni->fe, netdev, RTL_NI_PORT_PON,
 			       32 + llid, llid);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_fe_add_port);
 
 void rtl9617c_ni_fe_remove_port(struct device *dev, struct net_device *netdev)
 {
-	rtl_fe_remove_port(rtl_ni_from_dev(dev)->fe, netdev);
+	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
+
+	if (!ni)
+		return;
+	rtl_fe_remove_port(ni->fe, netdev);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_fe_remove_port);
 
@@ -263,35 +281,62 @@ int rtl9617c_ni_ets_to_weights(const struct tc_ets_qopt_offload *qopt,
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_ets_to_weights);
 
+int rtl9617c_ni_pon_setup_tc(struct device *dev, enum tc_setup_type type,
+			     void *data)
+{
+	return rtl_ni_qos_setup_pon_tc(rtl_ni_from_dev(dev), type, data);
+}
+EXPORT_SYMBOL_GPL(rtl9617c_ni_pon_setup_tc);
+
 int rtl9617c_ni_fe_setup_tc(struct device *dev, struct net_device *netdev,
 			    enum tc_setup_type type, void *data)
 {
-	return rtl_fe_setup_tc(rtl_ni_from_dev(dev)->fe, netdev, type, data);
+	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
+
+	if (!ni)
+		return -ENODEV;
+	return rtl_fe_setup_tc(ni->fe, netdev, type, data);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_fe_setup_tc);
 
 int rtl9617c_ni_fe_attach(struct device *dev)
 {
-	return rtl_fe_pon_attach(rtl_ni_from_dev(dev)->fe, true);
+	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
+
+	if (!ni)
+		return -ENODEV;
+	return rtl_fe_pon_attach(ni->fe, true);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_fe_attach);
 
 int rtl9617c_ni_fe_detach(struct device *dev)
 {
-	return rtl_fe_pon_attach(rtl_ni_from_dev(dev)->fe, false);
+	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
+
+	if (!ni)
+		return -ENODEV;
+	return rtl_fe_pon_attach(ni->fe, false);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_fe_detach);
 
 ssize_t rtl9617c_ni_fe_state(struct device *dev, char *buffer)
 {
-	return rtl_fe_state(rtl_ni_from_dev(dev)->fe, buffer);
+	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
+
+	if (!ni)
+		return -ENODEV;
+	return rtl_fe_state(ni->fe, buffer);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_fe_state);
 
 int rtl9617c_ni_itu_paths(struct device *dev, struct net_device *netdev,
 			  const struct rtl_itu_paths *paths)
 {
-	return rtl_fe_set_itu_paths(rtl_ni_from_dev(dev)->fe, netdev, paths);
+	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
+
+	if (!ni)
+		return -ENODEV;
+	return rtl_fe_set_itu_paths(ni->fe, netdev, paths);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_itu_paths);
 

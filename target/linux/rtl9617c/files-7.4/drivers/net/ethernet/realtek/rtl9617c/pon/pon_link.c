@@ -3,8 +3,8 @@
  * PON link state: activation, MAC preparation entry points, carrier and the
  * per-LLID registration observation exposed through sysfs.
  */
-#include <linux/hex.h>
 #include <linux/delay.h>
+#include <linux/hex.h>
 #include <linux/io.h>
 #include <linux/etherdevice.h>
 #include <linux/rtnetlink.h>
@@ -54,9 +54,11 @@ int rtl_pon_stop_locked(struct rtl9617c_pon *pon)
 		else
 			rtl_pon_xgpon_stop_locked(pon);
 	}
+	mutex_lock(&pon->lock);
+	rtl_pon_clear_keys(pon);
+	mutex_unlock(&pon->lock);
 	return ret;
 }
-
 
 static ssize_t state_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -111,7 +113,6 @@ static ssize_t led_state_show(struct device *dev, struct device_attribute *attr,
 	return size;
 }
 DEVICE_ATTR_RO(led_state);
-
 
 static ssize_t mac_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -244,8 +245,11 @@ static ssize_t fec_store(struct device *dev, struct device_attribute *attr, cons
 		return ret;
 	mutex_lock(&pon->control_lock);
 	mutex_lock(&pon->lock);
-	if (!rtl_pon_mode_is_epon(pon->mode) || !pon->mac_prepared)
+	if (!rtl_pon_mode_is_epon(pon->mode))
 		ret = -EOPNOTSUPP;
+	else if (!pon->mac_prepared || !rtl_pon_epon_mac_ready(pon) ||
+		 !rtl_pon_puc_ready(pon))
+		ret = -EAGAIN;
 	else {
 		rtl_pon_fec_set(&io, pon->mode, enable);
 		if (!enable && pon->mode != RTL_PON_EPON_BI10G)
@@ -256,7 +260,6 @@ static ssize_t fec_store(struct device *dev, struct device_attribute *attr, cons
 	return ret ? ret : count;
 }
 DEVICE_ATTR_RW(fec);
-
 
 static ssize_t onu_mac_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -298,7 +301,6 @@ static ssize_t factory_onu_mac_show(struct device *dev,
 }
 DEVICE_ATTR_RO(factory_onu_mac);
 
-
 static ssize_t traffic_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct rtl9617c_pon *pon = dev_get_drvdata(dev);
@@ -313,10 +315,10 @@ static ssize_t traffic_show(struct device *dev, struct device_attribute *attr, c
 		struct net_device *port = rcu_dereference(pon->oam_devices[i]);
 
 		if (port) {
-			received += port->stats.rx_packets;
-			transmitted += port->stats.tx_packets;
-			receive_drops += port->stats.rx_dropped;
-			transmit_drops += port->stats.tx_dropped;
+			received += DEV_STATS_READ(port, rx_packets);
+			transmitted += DEV_STATS_READ(port, tx_packets);
+			receive_drops += DEV_STATS_READ(port, rx_dropped);
+			transmit_drops += DEV_STATS_READ(port, tx_dropped);
 		}
 	}
 	rcu_read_unlock();
