@@ -49,7 +49,11 @@ pub const CLASS_FEC_PM_HISTORY_DATA: u16 = 312;
 pub const CLASS_VEIP: u16 = 329;
 pub const CLASS_ENHANCED_SECURITY_CONTROL: u16 = 332;
 pub const CLASS_ETHERNET_FRAME_EXTENDED_PM: u16 = 334;
+pub const CLASS_GEM_PORT_CTP_PM_HISTORY_DATA: u16 = 341;
+pub const CLASS_XGPON_TC_PM_HISTORY_DATA: u16 = 344;
+pub const CLASS_XGPON_DS_MGMT_PM_HISTORY_DATA: u16 = 345;
 pub const CLASS_VENDOR_351: u16 = 351;
+pub const CLASS_ENHANCED_FEC_PM_HISTORY_DATA: u16 = 453;
 pub const CLASS_VENDOR_65330: u16 = 0xff32;
 pub const CLASS_VENDOR_65346: u16 = 0xff42;
 pub const CLASS_CUC_ONU_CAPABILITY: u16 = 0xffb1;
@@ -637,6 +641,67 @@ const ETHERNET_FRAME_EXTENDED_PM_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_only(16, 4).runtime_only(),
 ];
 
+/* ITU-T G.988 §9.2.13 GEM port network CTP PM history data (ME 341). */
+const GEM_PORT_CTP_PM_ATTRIBUTES: &[AttributeDefinition] = &[
+    AttributeDefinition::read_only(1, 1),
+    AttributeDefinition::read_write(2, 2).required(0),
+    AttributeDefinition::read_only(3, 4).runtime_only(),
+    AttributeDefinition::read_only(4, 4).runtime_only(),
+    AttributeDefinition::read_only(5, 8).runtime_only(),
+    AttributeDefinition::read_only(6, 8).runtime_only(),
+    AttributeDefinition::read_only(7, 4).runtime_only(),
+];
+
+/* ITU-T G.988 §9.2.2 XG-PON TC performance monitoring history data (ME 344). */
+const XGPON_TC_PM_ATTRIBUTES: &[AttributeDefinition] = &[
+    AttributeDefinition::read_only(1, 1),
+    AttributeDefinition::read_write(2, 2).required(0),
+    AttributeDefinition::read_only(3, 4).runtime_only(),
+    AttributeDefinition::read_only(4, 4).runtime_only(),
+    AttributeDefinition::read_only(5, 4).runtime_only(),
+    AttributeDefinition::read_only(6, 4).runtime_only(),
+    AttributeDefinition::read_only(7, 4).runtime_only(),
+    AttributeDefinition::read_only(8, 4).runtime_only(),
+    AttributeDefinition::read_only(9, 4).runtime_only(),
+    AttributeDefinition::read_only(10, 4).runtime_only(),
+    AttributeDefinition::read_only(11, 8).runtime_only(),
+    AttributeDefinition::read_only(12, 8).runtime_only(),
+    AttributeDefinition::read_only(13, 4).runtime_only(),
+    AttributeDefinition::read_only(14, 4).runtime_only(),
+    AttributeDefinition::read_only(15, 4).runtime_only(),
+];
+
+/* ITU-T G.988 §9.2.3 XG-PON downstream management PM history data (ME 345). */
+const XGPON_DS_MGMT_PM_ATTRIBUTES: &[AttributeDefinition] = &[
+    AttributeDefinition::read_only(1, 1),
+    AttributeDefinition::read_write(2, 2).required(0),
+    AttributeDefinition::read_only(3, 4).runtime_only(),
+    AttributeDefinition::read_only(4, 4).runtime_only(),
+    AttributeDefinition::read_only(5, 4).runtime_only(),
+    AttributeDefinition::read_only(6, 4).runtime_only(),
+    AttributeDefinition::read_only(7, 4).runtime_only(),
+    AttributeDefinition::read_only(8, 4).runtime_only(),
+    AttributeDefinition::read_only(9, 4).runtime_only(),
+    AttributeDefinition::read_only(10, 4).runtime_only(),
+    AttributeDefinition::read_only(11, 4).runtime_only(),
+    AttributeDefinition::read_only(12, 4).runtime_only(),
+    AttributeDefinition::read_only(13, 4).runtime_only(),
+    AttributeDefinition::read_only(14, 4).runtime_only(),
+    AttributeDefinition::read_only(15, 4).runtime_only(),
+    AttributeDefinition::read_only(16, 4).runtime_only(),
+];
+
+/* ITU-T G.988 §9.2.15 Enhanced FEC performance monitoring history data (ME 453). */
+const ENHANCED_FEC_PM_ATTRIBUTES: &[AttributeDefinition] = &[
+    AttributeDefinition::read_only(1, 1),
+    AttributeDefinition::read_write(2, 2).required(0),
+    AttributeDefinition::read_only(3, 8).runtime_only(),
+    AttributeDefinition::read_only(4, 8).runtime_only(),
+    AttributeDefinition::read_only(5, 8).runtime_only(),
+    AttributeDefinition::read_only(6, 8).runtime_only(),
+    AttributeDefinition::read_only(7, 2).runtime_only(),
+];
+
 /* Huawei OLTs create vendor class 351 like a PM ME whose only create field is the threshold data pointer; its counters are not public. */
 const VENDOR_351_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_only(1, 1),
@@ -984,11 +1049,39 @@ pub static MANAGED_ENTITIES: &[ManagedEntityDefinition] = &[
         attributes: ETHERNET_FRAME_EXTENDED_PM_ATTRIBUTES,
     },
     ManagedEntityDefinition {
+        class_id: CLASS_GEM_PORT_CTP_PM_HISTORY_DATA,
+        name: "GEM port network CTP PM history data",
+        origin: ManagedEntityOrigin::Olt,
+        actions: ACTIONS_PM,
+        attributes: GEM_PORT_CTP_PM_ATTRIBUTES,
+    },
+    ManagedEntityDefinition {
+        class_id: CLASS_XGPON_TC_PM_HISTORY_DATA,
+        name: "XG-PON TC PM history data",
+        origin: ManagedEntityOrigin::Olt,
+        actions: ACTIONS_PM,
+        attributes: XGPON_TC_PM_ATTRIBUTES,
+    },
+    ManagedEntityDefinition {
+        class_id: CLASS_XGPON_DS_MGMT_PM_HISTORY_DATA,
+        name: "XG-PON downstream management PM history data",
+        origin: ManagedEntityOrigin::Olt,
+        actions: ACTIONS_PM,
+        attributes: XGPON_DS_MGMT_PM_ATTRIBUTES,
+    },
+    ManagedEntityDefinition {
         class_id: CLASS_VENDOR_351,
         name: "Vendor class 351",
         origin: ManagedEntityOrigin::Olt,
         actions: ACTIONS_PM,
         attributes: VENDOR_351_ATTRIBUTES,
+    },
+    ManagedEntityDefinition {
+        class_id: CLASS_ENHANCED_FEC_PM_HISTORY_DATA,
+        name: "Enhanced FEC PM history data",
+        origin: ManagedEntityOrigin::Olt,
+        actions: ACTIONS_PM,
+        attributes: ENHANCED_FEC_PM_ATTRIBUTES,
     },
     ManagedEntityDefinition {
         class_id: CLASS_VENDOR_65330,

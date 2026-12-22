@@ -1675,6 +1675,10 @@ fn collect_multicast_acl_vlan_id(row: &[u8], output: &mut BTreeSet<u16>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::omci::schema::{
+        CLASS_ENHANCED_FEC_PM_HISTORY_DATA, CLASS_GEM_PORT_CTP_PM_HISTORY_DATA,
+        CLASS_XGPON_DS_MGMT_PM_HISTORY_DATA, CLASS_XGPON_TC_PM_HISTORY_DATA,
+    };
 
     fn empty_mib() -> Mib {
         Mib {
@@ -1842,11 +1846,21 @@ mod tests {
             class_rows.contains_key(&CLASS_MAC_BRIDGE_PORT_PM_HISTORY_DATA.to_be_bytes().to_vec())
         );
         assert!(class_rows.contains_key(&CLASS_ETHERNET_FRAME_EXTENDED_PM.to_be_bytes().to_vec()));
+        assert!(class_rows.contains_key(&CLASS_GEM_PORT_CTP_PM_HISTORY_DATA.to_be_bytes().to_vec()));
+        assert!(class_rows.contains_key(&CLASS_XGPON_TC_PM_HISTORY_DATA.to_be_bytes().to_vec()));
+        assert!(
+            class_rows.contains_key(&CLASS_XGPON_DS_MGMT_PM_HISTORY_DATA.to_be_bytes().to_vec())
+        );
+        assert!(class_rows.contains_key(&CLASS_ENHANCED_FEC_PM_HISTORY_DATA.to_be_bytes().to_vec()));
         assert!(!class_rows.contains_key(&CLASS_VENDOR_351.to_be_bytes().to_vec()));
 
         for (class_id, payload) in [
             (CLASS_ETHERNET_FRAME_EXTENDED_PM, &control_block),
             (CLASS_MAC_BRIDGE_PORT_PM_HISTORY_DATA, &threshold),
+            (CLASS_GEM_PORT_CTP_PM_HISTORY_DATA, &threshold),
+            (CLASS_XGPON_TC_PM_HISTORY_DATA, &threshold),
+            (CLASS_XGPON_DS_MGMT_PM_HISTORY_DATA, &threshold),
+            (CLASS_ENHANCED_FEC_PM_HISTORY_DATA, &threshold),
             (CLASS_VENDOR_351, &threshold),
         ] {
             let create = Request {
