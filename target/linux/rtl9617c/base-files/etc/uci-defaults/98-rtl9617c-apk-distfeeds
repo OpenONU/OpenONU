@@ -8,8 +8,8 @@ if [ -f "$distfeeds" ]; then
 		-e 's|^\(https://.*/targets/rtl9617c/.*packages\.adb\)$|# \1|' \
 		-e 's|^\(http://.*/packages/[^/]*/rtl9617c/packages\.adb\)$|# \1|' \
 		-e 's|^\(https://.*/packages/[^/]*/rtl9617c/packages\.adb\)$|# \1|' \
-		-e 's|^\(http://.*/packages/[^/]*/video/packages\.adb\)$|# \1|' \
-		-e 's|^\(https://.*/packages/[^/]*/video/packages\.adb\)$|# \1|' \
+		-e 's|^\(http://.*/packages/[^/]*/rtl9617c_toys/packages\.adb\)$|# \1|' \
+		-e 's|^\(https://.*/packages/[^/]*/rtl9617c_toys/packages\.adb\)$|# \1|' \
 		"$distfeeds"
 fi
 

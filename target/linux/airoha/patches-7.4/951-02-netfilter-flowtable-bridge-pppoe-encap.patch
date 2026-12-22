@@ -1,0 +1,49 @@
+From: OpenONU <openonu@users.noreply.github.com>
+Subject: [PATCH] netfilter: flowtable: preserve PPPoE session encap on bridge offload
+
+When a transparent bridge forwards PPPoE Session frames (ETH_P_PPP_SES,
+e.g. pon0.41 <-> lan1 with a downstream router dialing PPPoE), neither
+bridge port is a Linux pppoe netdevice, so dev_fill_forward_path() never
+emits DEV_PATH_PPPOE. Without the PPPoE session ID in tuple->encap[],
+software flowtable lookup misses and hardware PPE rules omit
+FLOW_ACTION_PPPOE_PUSH.
+
+When building a bridge flowtable forward path for an ETH_P_PPP_SES
+packet, append the observed PPPoE session ID after any port/bridge VLAN
+encapsulations and mark needs_gso_segment so software and hardware
+offload (Airoha PPE) both match and re-encapsulate bridged PPPoE frames
+while keeping bridge FDB GC intact.
+
+---
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -16,6 +16,7 @@
+ #include <net/netfilter/nf_conntrack_extend.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include <linux/if_bridge.h>
++#include <linux/if_pppox.h>
+ #include <net/route.h>
+ #include <net/ip6_route.h>
+ #include <linux/if_vlan.h>
+@@ -295,6 +296,21 @@ static int nft_dev_forward_path(const st
+ 	if (!info.dev)
+ 		return -ENOENT;
+ 
++	if (is_bridging && pkt->skb->protocol == htons(ETH_P_PPP_SES)) {
++		struct pppoe_hdr *phdr, _phdr;
++
++		phdr = skb_header_pointer(pkt->skb, 0, sizeof(_phdr), &_phdr);
++		if (!phdr || phdr->ver != 1 || phdr->type != 1 ||
++		    phdr->code != 0 ||
++		    info.num_encaps >= NF_FLOW_TABLE_ENCAP_MAX)
++			return -ENOENT;
++
++		info.encap[info.num_encaps].id = ntohs(phdr->sid);
++		info.encap[info.num_encaps].proto = htons(ETH_P_PPP_SES);
++		info.num_encaps++;
++		info.needs_gso_segment = 1;
++	}
++
+ 	route->tuple[!dir].in.ifindex = info.dev->ifindex;
+ 	route->tuple[dir].out.ifindex = info.dev->ifindex;
+ 

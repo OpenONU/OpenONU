@@ -1,0 +1,80 @@
+Subject: [PATCH] netfilter: flowtable: tear down direct flows when the tunnel device goes down
+
+A flow that leaves through an L2TP, PPTP, DS-Lite or 6rd device can be
+offloaded with FLOW_OFFLOAD_XMIT_DIRECT. Record the tunnel device ifindex
+from DEV_PATH_PPP_TUNNEL / DEV_PATH_IP_TUNNEL in out.tun_ifidx and match
+it in nf_flow_tuple_uses_dev() so tunnel teardown flushes direct flows.
+---
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -178,6 +178,7 @@
+ 		struct {
+ 			u32		ifidx;
+ 			u32		upper_ifidx;
++			u32		tun_ifidx;
+ 			u8		h_source[ETH_ALEN];
+ 			u8		h_dest[ETH_ALEN];
+ 		} out;
+@@ -259,6 +260,7 @@
+ 			u32			ifindex;
+ 			u32			hw_ifindex;
+ 			u32			upper_ifindex;
++			u32			tun_ifindex;
+ 			u8			h_source[ETH_ALEN];
+ 			u8			h_dest[ETH_ALEN];
+ 			u8			needs_gso_segment:1,
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -107,6 +107,7 @@
+ 	   port_vlans:2;
+ 	bool has_ppp_tun;
+ 	bool has_ip_tun;
++	u32 tun_ifindex;
+ 	union {
+ 		struct net_device_ppp_tunnel ppp_tun;
+ 		struct net_device_ip_tunnel ip_tun;
+@@ -247,6 +248,7 @@
+ 			if (info->has_ppp_tun || info->has_ip_tun)
+ 				goto err_out;
+ 			info->has_ppp_tun = true;
++			info->tun_ifindex = path->dev->ifindex;
+ 			info->ppp_tun = path->ppp_tunnel;
+ 			if (is_valid_ether_addr(path->ppp_tunnel.h_dest)) {
+ 				memcpy(info->h_dest, path->ppp_tunnel.h_dest,
+@@ -258,6 +260,7 @@
+ 			if (info->has_ppp_tun || info->has_ip_tun)
+ 				goto err_out;
+ 			info->has_ip_tun = true;
++			info->tun_ifindex = path->dev->ifindex;
+ 			info->ip_tun = path->ip_tunnel;
+ 			if (is_valid_ether_addr(path->ip_tunnel.h_dest)) {
+ 				memcpy(info->h_dest, path->ip_tunnel.h_dest,
+@@ -390,6 +393,7 @@
+ 		route->tuple[dir].out.bridge_path = info.bridge_path;
+ 		route->tuple[dir].out.bridge_vlan = info.bridge_vlan;
+ 		route->tuple[dir].out.port_vlans = info.port_vlans;
++		route->tuple[dir].out.tun_ifindex = info.tun_ifindex;
+ 		route->tuple[dir].xmit_type = info.xmit_type;
+ 	}
+ 	route->tuple[dir].out.needs_gso_segment = info.needs_gso_segment;
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -157,6 +157,7 @@
+ 		       ETH_ALEN);
+ 		flow_tuple->out.ifidx = route->tuple[dir].out.ifindex;
+ 		flow_tuple->out.upper_ifidx = route->tuple[dir].out.upper_ifindex;
++		flow_tuple->out.tun_ifidx = route->tuple[dir].out.tun_ifindex;
+ 		flow_tuple->bridge_path = route->tuple[dir].out.bridge_path;
+ 		flow_tuple->bridge_vlan = route->tuple[dir].out.bridge_vlan;
+ 		flow_tuple->port_vlans = route->tuple[dir].out.port_vlans;
+@@ -846,7 +847,9 @@
+ 	case FLOW_OFFLOAD_XMIT_DIRECT:
+ 		return tuple->out.ifidx == dev->ifindex ||
+ 		       (tuple->out.upper_ifidx &&
+-			tuple->out.upper_ifidx == dev->ifindex);
++			tuple->out.upper_ifidx == dev->ifindex) ||
++		       (tuple->out.tun_ifidx &&
++			tuple->out.tun_ifidx == dev->ifindex);
+ 	default:
+ 		return false;
+ 	}

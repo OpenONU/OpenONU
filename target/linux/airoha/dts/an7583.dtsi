@@ -351,7 +351,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <5000>;
 
-			thermal-sensors = <&thermal 0>;
+			thermal-sensors = <&chip_scu 0>;
 
 			trips {
 				cpu_hot: cpu-hot {
@@ -381,14 +381,14 @@
 			polling-delay-passive = <0>;
 			polling-delay = <0>;
 
-			thermal-sensors = <&thermal 1>;
+			thermal-sensors = <&chip_scu 1>;
 		};
 
 		cpu_die_thermal: cpu-die-thermal {
 			polling-delay-passive = <0>;
 			polling-delay = <0>;
 
-			thermal-sensors = <&thermal 2>;
+			thermal-sensors = <&chip_scu 2>;
 		};
 	};
 
@@ -435,15 +435,11 @@
 		};
 
 		chip_scu: syscon@1fa20000 {
-			compatible = "airoha,en7581-chip-scu", "syscon", "simple-mfd";
+			compatible = "airoha,an7583-chip-scu", "syscon";
 			reg = <0x0 0x1fa20000 0x0 0x388>;
 
-			thermal: thermal {
-				compatible = "airoha,an7583-thermal";
-
-				/* Sensor: 0 bandgap, 1 GbE, 2 CPU die */
-				#thermal-sensor-cells = <1>;
-			};
+			/* Sensor: 0 bandgap, 1 GbE, 2 CPU die */
+			#thermal-sensor-cells = <1>;
 		};
 
 		pbus_csr: syscon@1fbe3400 {
@@ -493,6 +489,7 @@
 
 			an7583_pinctrl: pinctrl {
 				compatible = "airoha,an7583-pinctrl";
+				airoha,chip-scu = <&chip_scu>;
 
 				interrupt-parent = <&gic>;
 				interrupts = <GIC_SPI 26 IRQ_TYPE_LEVEL_HIGH>;

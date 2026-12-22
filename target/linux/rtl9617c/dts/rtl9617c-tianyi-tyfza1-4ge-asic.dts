@@ -155,12 +155,12 @@
 			gpios = <&gpio_bank3 3 GPIO_ACTIVE_LOW>;
 			debounce-interval = <100>;
 		};
-		led {
-			label = "led";
-			linux,code = <KEY_LIGHTS_TOGGLE>;
-			gpios = <&gpio_bank2 3 GPIO_ACTIVE_LOW>;
-			debounce-interval = <100>;
-		};
+		/*
+		 * Do NOT declare stock btn_led (gpio_bank2 3): on 4GE ASIC it
+		 * collides with voip_spi (GPIO_200..203) wired to the PEF31001
+		 * FXS SLIC, reading permanently active-low and forcing preinit
+		 * into failsafe on every boot.
+		 */
 	};
 
 	/*
