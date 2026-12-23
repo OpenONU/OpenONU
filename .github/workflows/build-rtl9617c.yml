@@ -111,6 +111,8 @@ jobs:
           assert_cfg 'CONFIG_LINUX_7_4=y'
           assert_cfg 'CONFIG_TARGET_MULTI_PROFILE=y'
           assert_cfg 'CONFIG_TARGET_PER_DEVICE_ROOTFS=y'
+          assert_cfg 'CONFIG_USES_SEPARATE_INITRAMFS=y'
+          assert_cfg 'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y'
           assert_cfg 'CONFIG_TARGET_INITRAMFS_COMPRESSION_XZ=y'
           assert_cfg 'CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024'
           assert_not_set 'CONFIG_KERNEL_DEBUG_INFO'
