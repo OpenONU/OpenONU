@@ -1017,8 +1017,8 @@ msgstr "保留继承值（关闭兼容覆写）"
 msgid "Save and apply, then restart the PON line or reboot. Stock filters (0x00820000) resolve O5->O2_3 deactivation loops on some Huawei/FiberHome OLTs."
 msgstr "保存应用后需重启 PON 线路或重启设备生效。原厂滤波基线（0x00820000）可解决部分华为 / 烽火 OLT 进 O5 后被踢回 O2_3 的问题。"
 
-msgid "If the ONU cannot register with a Huawei OLT, try OMCC version 0x86; for some China Unicom ALCL OLTs, try 0xb2."
-msgstr "若在华为 OLT 下无法注册，可尝试 OMCC 版本 0x86；部分中国联通贝尔/诺基亚（ALCL）OLT 可尝试 0xb2。"
+msgid "If the ONU cannot register with a Huawei OLT, try OMCC version 0x86 or 0xa2; for some China Unicom ALCL OLTs, try 0xb2."
+msgstr "若在华为 OLT 下无法注册，可尝试 OMCC 版本 0x86 或 0xa2；部分中国联通贝尔/诺基亚（ALCL）OLT 可尝试 0xb2。"
 
 msgid "CTC ONU SN format"
 msgstr "CTC ONU SN 上报格式"

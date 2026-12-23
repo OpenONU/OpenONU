@@ -313,12 +313,18 @@ return view.extend({
 		o.validate = asciiLength(1, 4);
 
 		o = s.taboption('compatibility', form.ListValue, 'omcc_version', _('OMCC version'));
-		o.value('0xb0', '0xb0');
-		o.value('0xb2', '0xb2');
 		o.value('0x86', '0x86');
+		o.value('0xa0', '0xa0');
+		o.value('0xa1', '0xa1');
+		o.value('0xa2', '0xa2');
+		o.value('0xa3', '0xa3');
+		o.value('0xb0', '0xb0');
+		o.value('0xb1', '0xb1');
+		o.value('0xb2', '0xb2');
+		o.value('0xb3', '0xb3');
 		o.default = '0xb0';
 		o.rmempty = false;
-		o.description = _('If the ONU cannot register with a Huawei OLT, try OMCC version 0x86; for some China Unicom ALCL OLTs, try 0xb2.');
+		o.description = _('If the ONU cannot register with a Huawei OLT, try OMCC version 0x86 or 0xa2; for some China Unicom ALCL OLTs, try 0xb2.');
 
 		o = s.taboption('compatibility', form.Flag, 'disable_enhanced_security', _('Disable enhanced security (Class 332)'));
 		o.default = '0';
