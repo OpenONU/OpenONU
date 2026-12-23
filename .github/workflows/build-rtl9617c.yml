@@ -180,33 +180,54 @@ jobs:
               print(f"  {os.path.basename(p)}: {sz/1048576:.2f} MiB")
               assert sz < MAX_ITB, f"IMAGE TOO LARGE FOR RTL9617C U-BOOT (>=48 MiB): {p} ({sz} bytes)"
 
-          sample = glob.glob("release_out/*pt1570_h10_ct_2p5g-squashfs-sysupgrade.itb")[0]
-          d = open(sample, "rb").read()
-          magic, totalsize, off_s, off_str, _, _, _, _, _, sz_s = struct.unpack(">10I", d[:40])
-          assert magic == 0xd00dfeed
-          def gs(o): return d[off_str+o:d.index(b"\x00", off_str+o)].decode()
-          pos = off_s; stk = []; kpos = ksz = None
-          while pos < off_s + sz_s:
-              t = struct.unpack(">I", d[pos:pos+4])[0]; pos += 4
-              if t == 1:
-                  e = d.index(b"\x00", pos); stk.append(d[pos:e].decode()); pos = (e+4)&~3
-              elif t == 2: stk.pop()
-              elif t == 3:
-                  pl, no = struct.unpack(">II", d[pos:pos+8]); pos += 8; v = d[pos:pos+pl]; pos = (pos+pl+3)&~3
-                  pn = gs(no)
-                  if stk[-1:] == ["kernel-1"]:
-                      if pn == "data-position": kpos = struct.unpack(">I", v)[0]
-                      elif pn == "data-size": ksz = struct.unpack(">I", v)[0]
-              elif t == 9: break
-          assert kpos and ksz
-          raw = gzip.decompress(d[kpos:kpos+ksz])
-          _, img_sz, _ = struct.unpack("<QQQ", raw[8:32])
-          print(f"Uncompressed Image: {len(raw)/1048576:.2f} MiB, ARM64 image_size: {img_sz/1048576:.2f} MiB (end=0x{0x08000000+img_sz:08x})")
-          assert len(raw) < MAX_KERNEL and img_sz < MAX_KERNEL, f"Kernel Image exceeds 16 MiB (0x09000000) limit: {img_sz}"
-          for sym in [b"realtek,taurus-pinctrl", b"pinctrl-taurus", b"realtek,taurus-peri-ictl",
-                      b"realtek,taurus-gpio", b"realtek,taurus-qspi", b"RTL9617C Quad GPHY",
-                      b"vpatch", b"RTL8221B", b"fitblk"]:
-              assert sym in raw, f"CRITICAL DRIVER MISSING FROM KERNEL IMAGE: {sym}"
+          def parse_fit_nodes(d):
+              magic, totalsize, off_s, off_str, _, _, _, _, _, sz_s = struct.unpack(">10I", d[:40])
+              assert magic == 0xd00dfeed
+              def gs(o): return d[off_str+o:d.index(b"\x00", off_str+o)].decode()
+              pos = off_s; stk = []; nodes = {}
+              while pos < off_s + sz_s:
+                  t = struct.unpack(">I", d[pos:pos+4])[0]; pos += 4
+                  if t == 1:
+                      e = d.index(b"\x00", pos); stk.append(d[pos:e].decode()); pos = (e+4)&~3
+                  elif t == 2: stk.pop()
+                  elif t == 3:
+                      pl, no = struct.unpack(">II", d[pos:pos+8]); pos += 8; v = d[pos:pos+pl]; pos = (pos+pl+3)&~3
+                      pn = gs(no)
+                      if len(stk) >= 3 and stk[1] == "images":
+                          nd = nodes.setdefault(stk[2], {})
+                          if pn in ("data-position", "data-size"):
+                              nd[pn] = struct.unpack(">I", v)[0]
+                          elif pn == "data":
+                              nd["data"] = v
+                  elif t == 9: break
+              return nodes
+
+          def extract_kernel(d, nodes):
+              k = nodes["kernel-1"]
+              if "data" in k:
+                  kraw = k["data"]
+              else:
+                  kraw = d[k["data-position"]:k["data-position"]+k["data-size"]]
+              return gzip.decompress(kraw)
+
+          for suffix in ("pt1570_h10_ct_2p5g-squashfs-sysupgrade.itb", "pt1570_h10_ct_2p5g-initramfs-recovery.itb"):
+              sample = glob.glob(f"release_out/*{suffix}")[0]
+              d = open(sample, "rb").read()
+              nodes = parse_fit_nodes(d)
+              raw = extract_kernel(d, nodes)
+              _, img_sz, _ = struct.unpack("<QQQ", raw[8:32])
+              print(f"{os.path.basename(sample)} kernel-1: {len(raw)/1048576:.2f} MiB, ARM64 image_size: {img_sz/1048576:.2f} MiB (end=0x{0x08000000+img_sz:08x})")
+              assert len(raw) < MAX_KERNEL and img_sz < MAX_KERNEL, f"Kernel Image exceeds 16 MiB (0x09000000) limit in {sample}: {img_sz}"
+              if "initramfs" in suffix:
+                  assert "initrd-1" in nodes, f"Separate initrd-1 node missing in {sample} (separate_ramdisk not active!)"
+                  rd = nodes["initrd-1"]
+                  rdsz = len(rd["data"]) if "data" in rd else rd.get("data-size", 0)
+                  print(f"  separate initrd-1 size: {rdsz/1048576:.2f} MiB")
+                  assert rdsz > 1024 * 1024, f"initrd-1 unexpectedly small in {sample}: {rdsz}"
+              for sym in [b"realtek,taurus-pinctrl", b"pinctrl-taurus", b"realtek,taurus-peri-ictl",
+                          b"realtek,taurus-gpio", b"realtek,taurus-qspi", b"RTL9617C Quad GPHY",
+                          b"vpatch", b"RTL8221B", b"fitblk"]:
+                  assert sym in raw, f"CRITICAL DRIVER MISSING FROM KERNEL IMAGE ({sample}): {sym}"
           print("ALL RTL9617C BINARY & U-BOOT WINDOW GATES PASSED!")
           PY
 

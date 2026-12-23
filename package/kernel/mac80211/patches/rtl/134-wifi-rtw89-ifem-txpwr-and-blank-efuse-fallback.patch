@@ -1,0 +1,129 @@
+From: OpenONU <openonu@users.noreply.github.com>
+Subject: [PATCH] wifi: rtw89: cap 8192xb iFEM TX power, re-apply AP TX power, and handle blank eFuse
+
+1. On RTL8192XB AP-FW iFEM boards (rfe-type < 51, e.g. Youhua PT1570-H10
+   with RFE 50), the shared AP by-rate table contains eFEM targets up to
+   27 dBm which overdrive the internal PA. Cap hw_max and user TX power
+   limits at 20 dBm for RTL8192XB iFEM boards (ported from xcc360 /
+   chkdsk228).
+2. Re-apply rtw89_core_set_chip_txpwr() at the end of rtw89_ops_start_ap()
+   after rtw89_chip_rfk_channel() so AP-FW TX power and vendor limit
+   table clears (0xd208[21:20], 0xd21c[18]) always take effect after RFK
+   even when UCI txpower did not change across boot or wifi reload.
+3. On boards with realtek,preserve-xtal-trim (PT1570-H10) whose chip
+   eFuse and factory wifi-calibration nvmem are both blank (0xff),
+   rtw8192xb_read_efuse() left efuse->xtal_cap at 0xff, which
+   rtw89_phy_cfo_init() masked to 0x7f (maximum crystal detune, making
+   2.4 GHz beacons invisible to strict clients and causing association
+   loops). Fall back to nominal midpoint 0x3f just like rtw8852c.
+4. When both chip eFuse and factory calibration lack a valid MAC address
+   (e.g. blank ff:ff:ff:ff:ff:ff), assign a valid random locally
+   administered MAC via eth_random_addr() in rtw8192xb_read_efuse() and
+   rtw8852c_read_efuse() instead of leaving perm_addr invalid and making
+   hostapd fail interface creation with -EAFNOSUPPORT / EINVAL.
+
+Signed-off-by: OpenONU <openonu@users.noreply.github.com>
+---
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/core.h
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
+@@ -8142,6 +8142,12 @@ static inline bool rtw89_ap_fw_use_byr_t
+ 	       rtwdev->efuse.rfe_type >= 50;
+ }
+ 
++static inline bool rtw89_is_8192xb_ifem(struct rtw89_dev *rtwdev)
++{
++	return rtwdev->chip->chip_id == RTL8192XB &&
++	       rtwdev->efuse.rfe_type < 51;
++}
++
+ static inline bool rtw89_is_rtl885xb(struct rtw89_dev *rtwdev)
+ {
+ 	enum rtw89_core_chip_id chip_id = rtwdev->chip->chip_id;
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/mac80211.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/mac80211.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/mac80211.c
+@@ -937,6 +937,9 @@ static int rtw89_ops_start_ap(struct iee
+ 	rtw89_core_recalc_txpwr(rtwdev);
+ 	rtw89_chip_rfk_channel(rtwdev, rtwvif_link);
+ 
++	if (rtw89_is_ap_fw(rtwdev))
++		rtw89_core_set_chip_txpwr(rtwdev);
++
+ 	if (RTW89_CHK_FW_FEATURE(NOTIFY_AP_INFO, &rtwdev->fw)) {
+ 		ret = rtw89_fw_h2c_ap_info_refcount(rtwdev, true);
+ 		if (ret)
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/phy.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/phy.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/phy.c
+@@ -2723,6 +2723,8 @@ int rtw89_phy_get_hw_max_txpwr_dbm(struc
+ 		return 0;
+ 
+ 	max_dbm = max_rf >> chip->txpwr_factor_rf;
++	if (rtw89_is_8192xb_ifem(rtwdev))
++		max_dbm = min_t(int, max_dbm, 20);
+ 	return max_dbm > 0 ? max_dbm : 0;
+ }
+ 
+@@ -2821,11 +2823,19 @@ static bool rtw89_phy_validate_txpwr_lim
+ 
+ s8 rtw89_phy_get_user_txpwr_limit(struct rtw89_dev *rtwdev)
+ {
++	s8 lmt;
++
+ 	if (rtwdev->txpower_dbm == INT_MIN)
+-		return RTW89_SAR_TXPWR_MAC_MAX;
++		lmt = RTW89_SAR_TXPWR_MAC_MAX;
++	else
++		lmt = rtw89_phy_txpwr_dbm_to_mac(rtwdev,
++						 clamp_t(int, rtwdev->txpower_dbm, -32, 32));
++
++	/* RTL8192XB AP-FW iFEM boards have no external PA: cap at 20 dBm. */
++	if (rtw89_is_8192xb_ifem(rtwdev))
++		lmt = min_t(s8, lmt, rtw89_phy_txpwr_dbm_to_mac(rtwdev, 20));
+ 
+-	return rtw89_phy_txpwr_dbm_to_mac(rtwdev,
+-					  clamp_t(int, rtwdev->txpower_dbm, -32, 32));
++	return lmt;
+ }
+ EXPORT_SYMBOL(rtw89_phy_get_user_txpwr_limit);
+ 
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/rtw8852c.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
+@@ -761,6 +761,12 @@ static int rtw8852c_read_efuse(struct rt
+ 	if (efuse->xtal_cap == 0xff)
+ 		efuse->xtal_cap = 0x3f;
+ 
++	if (!is_valid_ether_addr(efuse->addr)) {
++		eth_random_addr(efuse->addr);
++		rtw89_warn(rtwdev, "invalid efuse/factory MAC, using random %pM\n",
++			   efuse->addr);
++	}
++
+ 	return 0;
+ }
+ 
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
+@@ -590,6 +590,14 @@ static int rtw8192xb_read_efuse(struct r
+ 				   "realtek,preserve-xtal-trim")) {
+ 		efuse->xtal_cap = 0x7f;
+ 		rtwdev->cfo_tracking.share_xtal = true;
++	} else if (efuse->xtal_cap == 0xff) {
++		efuse->xtal_cap = 0x3f;
++	}
++
++	if (!is_valid_ether_addr(efuse->addr)) {
++		eth_random_addr(efuse->addr);
++		rtw89_warn(rtwdev, "invalid efuse/factory MAC, using random %pM\n",
++			   efuse->addr);
+ 	}
+ 
+ 	return 0;

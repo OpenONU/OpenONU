@@ -5,7 +5,7 @@ ARCH:=aarch64
 BOARD:=rtl9617c
 BOARDNAME:=Realtek RTL9617C (Taurus)
 SUBTARGETS:=generic
-FEATURES:=audio fpu nand ramdisk squashfs
+FEATURES:=audio fpu nand ramdisk separate_ramdisk squashfs
 CPU_TYPE:=cortex-a53
 
 KERNEL_PATCHVER:=7.4
