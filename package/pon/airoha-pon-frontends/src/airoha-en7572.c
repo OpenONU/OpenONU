@@ -442,7 +442,6 @@ try_fw_fallback:
 		}
 	}
 
-validate:
 	en->bob_a0_valid = en7572_bob_table_valid(en->bob);
 	en->bob_a2_valid = en7572_bob_table_valid(en->bob + EN7572_BOB_A2_BASE);
 
