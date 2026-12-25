@@ -1,7 +1,12 @@
-name: Build OpenONU ZTE Fleet (ZX279133 & ZX279128, Linux 7.4)
+name: Build OpenONU ZTE ZX279133/ZX279132 Fleet (17 Profiles, Linux 7.4)
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_from_run_id:
+        description: "Optional: skip build and publish firmware-zte-linux74 from an existing run ID"
+        required: false
+        default: ""
 
 concurrency:
   group: build-zte-${{ github.ref }}
@@ -9,10 +14,12 @@ concurrency:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   build:
     name: Build ZTE ZX279133/ZX279132 PON ONU Fleet (17 Profiles, Linux 7.4)
+    if: ${{ inputs.publish_from_run_id == '' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Free disk space on runner
@@ -210,15 +217,27 @@ jobs:
   release:
     name: Publish GitHub Release (All 17 ZTE ZX279133/ZX279132 Linux 7.4)
     needs: build
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
-      - name: Download built ZTE firmware
+      - name: Download built ZTE firmware (current run)
+        if: ${{ inputs.publish_from_run_id == '' }}
         uses: actions/download-artifact@v6
         with:
           name: firmware-zte-linux74
           path: release_assets
+
+      - name: Download built ZTE firmware (specified run ID)
+        if: ${{ inputs.publish_from_run_id != '' }}
+        uses: actions/download-artifact@v6
+        with:
+          name: firmware-zte-linux74
+          path: release_assets
+          run-id: ${{ inputs.publish_from_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Generate SHA256SUMS
         working-directory: release_assets
@@ -232,17 +251,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="zte-v$(date -u +%Y%m%d)-r${{ github.run_number }}"
-          TITLE="OpenONU ZTE Fleet (ZX279133 + ZX279128, Linux 7.4 Final) - $(date -u +%Y-%m-%d)"
+          TITLE="OpenONU ZTE ZX279133/ZX279132 Fleet (17 Profiles, Linux 7.4 Final) - $(date -u +%Y-%m-%d)"
           cat << 'NOTES' > release_notes.md
-          ### OpenONU ZTE Firmware Build Summary
+          ### OpenONU ZTE ZX279133 / ZX279132 Firmware Build Summary
           - **Kernel**: **Linux 7.4 Final** (`linux-7.4.tar.xz`, upgraded from 7.4-rc6; ported from `fxfall/ZWRT`)
-          - **NEW Platform — ZTE ZX279128 (`target/linux/zx279128`)**: Added ARMv7 dual Cortex-A9 gateway support for **ZTE ZXHN Z500** (`zte_zxhn-z500`, 3× GE switch + PPE + MT7613BE 5G + MT7603E 2.4G + L2C-310 IO read lock + FullCone NAT + native TPROXY/TUN kmods + OpenONU LuCI Theme).
           - **NEW ZX279133 Boards (+2 -> 17 Profiles)**: Added **Skyworth SK-D847N** (`skyworth_sk-d847n`, MT7916 Wi-Fi 6 + WOE) and **ZTE ZXHN F7615TV3** (`zte_f7615tv3`, MT7916 Wi-Fi 6 + WOE).
-          - **DAE v2.1.3 + Honk v0.1.0-beta.8 (embedded doona UI + Clash/Native API)**: Pre-installed `dae` + `honk` + `luci-app-dae` + `luci-app-honk` + `luci-lib-daeuniverse` on all ZX279133/ZX279132 boards, while preserving all native nftables TPROXY / Socket / NFQUEUE / `kmod-npu-tun` kernel modules.
-          - **FullCone NAT & Auto-Mount**: Enabled `CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y` in ZX279133 & ZX279128 kernels for `kmod-nft-fullcone`, and enabled universal USB storage auto-mount (`anon_mount=1` / `auto_mount=1` / `auto_swap=1`).
-          - **Formats**:
-            - ZX279133 / ZX279132: `*-squashfs-sysupgrade.bin` (16 flashable profiles) + `*-initramfs.itb` (all 17 RAM-boot recovery profiles; `zte_f7615mv3` is Stage-1 initramfs-only)
-            - ZX279128: `*-zte_zxhn-z500-squashfs-sysupgrade.bin` + `*-zte_zxhn-z500-initramfs.uImage`
+          - **DAE v2.1.3 + Honk v0.1.0-beta.8 (embedded doona UI + Clash/Native API)**: Pre-installed `dae` + `honk` + `luci-app-dae` + `luci-app-honk` + `luci-lib-daeuniverse` on all 17 ZX279133/ZX279132 boards, while preserving all native nftables TPROXY / Socket / NFQUEUE / `kmod-npu-tun` kernel modules.
+          - **FullCone NAT & Auto-Mount**: Enabled `CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y` in ZX279133 kernel for `kmod-nft-fullcone`, and enabled universal USB storage auto-mount (`anon_mount=1` / `auto_mount=1` / `auto_swap=1`).
+          - **Formats**: `*-squashfs-sysupgrade.bin` (16 flashable profiles) + `*-initramfs.itb` (all 17 RAM-boot recovery profiles; `zte_f7615mv3` is Stage-1 initramfs-only).
 
           ### Supported ZTE ZX279133 / ZX279132 Devices (17 Profiles)
           | Profile | Board | SoC / Flash Layout | Interfaces | Wireless / Extra |
@@ -264,11 +280,6 @@ jobs:
           | `zte_g7615av5` | ZTE ZXHN G7615AV5 | ZX279133, `nand-ubi` | 1× 2.5G (ZX279201) + 3× GE, Combo PON | MT7916 Wi-Fi 6 (WOE) + FTTR OLT + Mesh + SR LEDs |
           | `zte_g7615v2` | ZTE ZXHN G7615V2 | ZX279133, `nand-ubi` | 1× 2.5G (ZX279201) + 3× GE, 10G PON | MT7916 Wi-Fi 6 (WOE) |
           | `zte_g7715v5` | ZTE ZXHN G7715V5 | ZX279133, `nand-ubi` | 1× 2.5G (ZX279201) + 3× GE, 10G PON | QCN9224 Wi-Fi 7 (`ath12k` dual-MAC) |
-
-          ### Supported ZTE ZX279128 Devices (1 Profile, ARMv7)
-          | Profile | Board | SoC / Flash Layout | Interfaces | Wireless |
-          | --- | --- | --- | --- | --- |
-          | `zte_zxhn-z500` | ZTE ZXHN Z500 (HW V11) | ZX279128S, dual-slot `kernel2`+`openwrt` (8 MiB SquashFS) | 3× GE (WAN + LAN1 + LAN2) | MT7613BE (5 GHz) + MT7603E (2.4 GHz) |
 
           > **Note**: Always back up vendor calibration partitions (`parameter tags`, `wlan`, `usercfg`) and verify `cat /tmp/sysinfo/board_name` + `SHA256SUMS.txt` before flashing (`sysupgrade -T <image>`). For `zte_g7615` (ZX279132), Syzygy dual-UBI U-Boot is required before flashing `sysupgrade.bin`. Built from commit `${{ github.sha }}`.
           NOTES
