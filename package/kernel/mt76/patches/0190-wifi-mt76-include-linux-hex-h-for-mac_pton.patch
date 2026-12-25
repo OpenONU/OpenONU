@@ -1,0 +1,20 @@
+From: OpenONU <openonu@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7615: include <linux/hex.h> for mac_pton() on Linux 7.4
+
+Linux 7.4 decoupled <linux/hex.h> (which declares mac_pton()) from
+<linux/kernel.h>, causing mt7615/debugfs.c to fail with an implicit
+declaration error. Include <linux/hex.h> when available.
+
+---
+--- a/mt7615/debugfs.c
++++ b/mt7615/debugfs.c
+@@ -1,5 +1,9 @@
+ // SPDX-License-Identifier: BSD-3-Clause-Clear
+ 
++#if __has_include(<linux/hex.h>)
++#include <linux/hex.h>
++#endif
++
+ #include "mt7615.h"
+ 
+ static int
