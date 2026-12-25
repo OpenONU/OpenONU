@@ -173,14 +173,18 @@ def main() -> int:
     )
 
     # 3. luci-app-upnp: handle nftables inline counters before `dnat ip to`
-    patch_file(
-        root / "feeds/luci/applications/luci-app-upnp/root/usr/share/rpcd/ucode/luci.upnp",
-        marker="th dport ([0-9]+).* dnat ip to",
-        old="th dport ([0-9]+) dnat ip to ([0-9.]+):([0-9]+)",
-        new="th dport ([0-9]+).* dnat ip to ([0-9.]+):([0-9]+)",
-        desc="luci-app-upnp nftables counter regex",
-        strict=args.strict,
-    )
+    upnp_file = root / "feeds/luci/applications/luci-app-upnp/root/usr/share/rpcd/ucode/luci.upnp"
+    if upnp_file.exists() and "counter packets [0-9]+ bytes [0-9]+" in upnp_file.read_text(encoding="utf-8"):
+        print(f"[SKIP] upstream already handles nftables counters: {upnp_file}")
+    else:
+        patch_file(
+            upnp_file,
+            marker="th dport ([0-9]+).* dnat ip to",
+            old="th dport ([0-9]+) dnat ip to ([0-9.]+):([0-9]+)",
+            new="th dport ([0-9]+).* dnat ip to ([0-9.]+):([0-9]+)",
+            desc="luci-app-upnp nftables counter regex",
+            strict=args.strict,
+        )
 
     # 4. luci-mod-system: wait until uhttpd goes down before polling reconnect during sysupgrade
     patch_file(
