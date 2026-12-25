@@ -5,7 +5,8 @@
 use super::protocol::{
     ACTION_CREATE, ACTION_DELETE, ACTION_GET, ACTION_GET_ALL_ALARMS, ACTION_GET_ALL_ALARMS_NEXT,
     ACTION_GET_CURRENT_DATA, ACTION_GET_NEXT, ACTION_MIB_RESET, ACTION_MIB_UPLOAD,
-    ACTION_MIB_UPLOAD_NEXT, ACTION_SET, ACTION_SET_TABLE, ACTION_SYNCHRONIZE_TIME,
+    ACTION_MIB_UPLOAD_NEXT, ACTION_REBOOT, ACTION_SET, ACTION_SET_TABLE, ACTION_SYNCHRONIZE_TIME,
+    ACTION_TEST,
 };
 
 pub const CLASS_ONU_DATA: u16 = 2;
@@ -54,10 +55,12 @@ pub const CLASS_ETHERNET_FRAME_EXTENDED_PM: u16 = 334;
 pub const CLASS_GEM_PORT_CTP_PM_HISTORY_DATA: u16 = 341;
 pub const CLASS_XGPON_TC_PM_HISTORY_DATA: u16 = 344;
 pub const CLASS_XGPON_DS_MGMT_PM_HISTORY_DATA: u16 = 345;
+pub const CLASS_XGPON_US_MGMT_PM_HISTORY_DATA: u16 = 346;
 pub const CLASS_VENDOR_350: u16 = 350;
 pub const CLASS_VENDOR_351: u16 = 351;
 pub const CLASS_VENDOR_373: u16 = 373;
 pub const CLASS_ETHERNET_FRAME_EXTENDED_PM_64BIT: u16 = 425;
+pub const CLASS_ETHERNET_FRAME_EXTENDED_PM_64BIT_426: u16 = 426;
 pub const CLASS_ENHANCED_FEC_PM_HISTORY_DATA: u16 = 453;
 pub const CLASS_VENDOR_65330: u16 = 0xff32;
 pub const CLASS_VENDOR_65346: u16 = 0xff42;
@@ -198,6 +201,7 @@ const ACTIONS_PM: u32 = ACTIONS_OLT_RW | action_bit(ACTION_GET_CURRENT_DATA);
 const UNUSED_U16: &[u8] = &[0xff, 0xff];
 const DEFAULT_TPID: &[u8] = &[0x81, 0x00];
 const SECURITY_KEY_LENGTH: &[u8] = &[0, 128];
+const UNDEFINED_MSK_NAME: &[u8] = &[0xff; 16];
 
 const ONU_DATA_ATTRIBUTES: &[AttributeDefinition] = &[AttributeDefinition::read_write(1, 1)];
 
@@ -434,9 +438,9 @@ const GEM_PORT_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_write(2, 2).required(2),
     AttributeDefinition::read_write(3, 1).required(4),
     AttributeDefinition::read_write(4, 2).required(5),
-    AttributeDefinition::read_write(5, 2).required(7),
+    AttributeDefinition::read_write(5, 2).optional(7),
     AttributeDefinition::read_only(6, 1),
-    AttributeDefinition::read_write(7, 2).required(9),
+    AttributeDefinition::read_write(7, 2).optional(9),
     AttributeDefinition::read_only(8, 1),
     AttributeDefinition::read_write(9, 2).optional(11),
     AttributeDefinition::read_write(10, 1).optional(13),
@@ -467,7 +471,7 @@ const TRAFFIC_SCHEDULER_ATTRIBUTES: &[AttributeDefinition] = &[
 
 const TRAFFIC_DESCRIPTOR_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_write(1, 4).required(0),
-    AttributeDefinition::read_write(2, 4).required(4),
+    AttributeDefinition::read_write(2, 4).optional(4),
     AttributeDefinition::read_write(3, 4).optional(8),
     AttributeDefinition::read_write(4, 4).optional(12),
     AttributeDefinition::read_write(5, 1).optional(16),
@@ -483,7 +487,7 @@ const MULTICAST_GEM_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_write(4, 2).required(5),
     AttributeDefinition::read_only(5, 1),
     AttributeDefinition::read_only(6, 1),
-    AttributeDefinition::read_write(7, 2).required(7),
+    AttributeDefinition::read_write(7, 2).optional(7),
     AttributeDefinition::read_write(8, 1).optional(9),
     AttributeDefinition::read_write_table(9, 12),
 ];
@@ -546,8 +550,8 @@ const ENHANCED_SECURITY_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_only_table(6, 16),
     AttributeDefinition::read_write_table(7, 17),
     AttributeDefinition::read_write(8, 1),
-    AttributeDefinition::read_only(9, 1),
-    AttributeDefinition::read_only(10, 16),
+    AttributeDefinition::read_only(9, 1).with_default(&[1]),
+    AttributeDefinition::read_only(10, 16).with_default(UNDEFINED_MSK_NAME),
     AttributeDefinition::read_write_table(11, 18),
     AttributeDefinition::read_only(12, 2).with_default(SECURITY_KEY_LENGTH),
 ];
@@ -719,6 +723,17 @@ const XGPON_DS_MGMT_PM_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_only(14, 4).runtime_only(),
     AttributeDefinition::read_only(15, 4).runtime_only(),
     AttributeDefinition::read_only(16, 4).runtime_only(),
+];
+
+/* ITU-T G.988 §9.2.4 XG-PON upstream management PM history data (ME 346). */
+const XGPON_US_MGMT_PM_ATTRIBUTES: &[AttributeDefinition] = &[
+    AttributeDefinition::read_only(1, 1),
+    AttributeDefinition::read_write(2, 2).required(0),
+    AttributeDefinition::read_only(3, 4).runtime_only(),
+    AttributeDefinition::read_only(4, 4).runtime_only(),
+    AttributeDefinition::read_only(5, 4).runtime_only(),
+    AttributeDefinition::read_only(6, 4).runtime_only(),
+    AttributeDefinition::read_only(7, 4).runtime_only(),
 ];
 
 /* Huawei OLTs query and configure vendor class 350 (ONT Image Mode) singleton 0 via GET/SET. */
@@ -983,7 +998,10 @@ pub static MANAGED_ENTITIES: &[ManagedEntityDefinition] = &[
         class_id: CLASS_ONU_G,
         name: "ONU-G",
         origin: ManagedEntityOrigin::Onu,
-        actions: ACTIONS_ONU_RW | action_bit(ACTION_SYNCHRONIZE_TIME),
+        actions: ACTIONS_ONU_RW
+            | action_bit(ACTION_SYNCHRONIZE_TIME)
+            | action_bit(ACTION_REBOOT)
+            | action_bit(ACTION_TEST),
         attributes: ONU_G_ATTRIBUTES,
     },
     ManagedEntityDefinition {
@@ -1004,7 +1022,7 @@ pub static MANAGED_ENTITIES: &[ManagedEntityDefinition] = &[
         class_id: CLASS_ANI_G,
         name: "ANI-G",
         origin: ManagedEntityOrigin::Onu,
-        actions: ACTIONS_ONU_RW,
+        actions: ACTIONS_ONU_RW | action_bit(ACTION_TEST),
         attributes: ANI_G_ATTRIBUTES,
     },
     ManagedEntityDefinition {
@@ -1176,6 +1194,13 @@ pub static MANAGED_ENTITIES: &[ManagedEntityDefinition] = &[
         attributes: XGPON_DS_MGMT_PM_ATTRIBUTES,
     },
     ManagedEntityDefinition {
+        class_id: CLASS_XGPON_US_MGMT_PM_HISTORY_DATA,
+        name: "XG-PON upstream management PM history data",
+        origin: ManagedEntityOrigin::Olt,
+        actions: ACTIONS_PM,
+        attributes: XGPON_US_MGMT_PM_ATTRIBUTES,
+    },
+    ManagedEntityDefinition {
         class_id: CLASS_VENDOR_350,
         name: "Vendor class 350",
         origin: ManagedEntityOrigin::Onu,
@@ -1199,6 +1224,13 @@ pub static MANAGED_ENTITIES: &[ManagedEntityDefinition] = &[
     ManagedEntityDefinition {
         class_id: CLASS_ETHERNET_FRAME_EXTENDED_PM_64BIT,
         name: "Ethernet frame extended PM 64-Bit",
+        origin: ManagedEntityOrigin::Olt,
+        actions: ACTIONS_PM,
+        attributes: ETHERNET_FRAME_EXTENDED_PM_64BIT_ATTRIBUTES,
+    },
+    ManagedEntityDefinition {
+        class_id: CLASS_ETHERNET_FRAME_EXTENDED_PM_64BIT_426,
+        name: "Ethernet frame extended PM 64-Bit (426)",
         origin: ManagedEntityOrigin::Olt,
         actions: ACTIONS_PM,
         attributes: ETHERNET_FRAME_EXTENDED_PM_64BIT_ATTRIBUTES,
