@@ -118,11 +118,11 @@ jobs:
 
           make defconfig
           if [ "${{ matrix.subtarget }}" = "an7581" ]; then
-            # Disable uboot-airoha & TFA packages on AN7581 while keeping uboot-envtools intact
-            sed -i -E 's/^(CONFIG_PACKAGE_(uboot-airoha|arm-trusted-firmware|trusted-firmware-a)[^=]*)=.*/# \1 is not set/' .config
+            # Disable u-boot-* & TFA packages on AN7581 while keeping uboot-envtools intact
+            sed -i -E 's/^(CONFIG_PACKAGE_(u-boot-|uboot-airoha|arm-trusted-firmware|trusted-firmware-a)[^=]*)=.*/# \1 is not set/' .config
           else
-            # Keep uboot-airoha-an7583_vsol + TFA bl2/bl31 for VSOL V2902A-S; skip Nokia/RFB U-Boot
-            sed -i -E 's/^(CONFIG_PACKAGE_uboot-airoha-an7583_(nokia_xg-040g-mf|rfb))=.*/# \1 is not set/' .config
+            # Keep u-boot-an7583_vsol + TFA bl2/bl31 for VSOL V2902A-S; skip Nokia/RFB U-Boot
+            sed -i -E 's/^(CONFIG_PACKAGE_u-boot-an7583_(nokia_xg-040g-mf|rfb))=.*/# \1 is not set/' .config
           fi
           make defconfig
 
@@ -144,7 +144,7 @@ jobs:
           assert_cfg 'CONFIG_PACKAGE_kmod-nfnetlink-queue=y'
           assert_cfg 'CONFIG_PACKAGE_kmod-tun=y'
           if [ "${{ matrix.subtarget }}" = "an7583" ]; then
-            assert_cfg 'CONFIG_PACKAGE_uboot-airoha-an7583_vsol=y'
+            assert_cfg 'CONFIG_PACKAGE_u-boot-an7583_vsol=y'
             assert_cfg 'CONFIG_PACKAGE_trusted-firmware-a-an7583-bl2=y'
             assert_cfg 'CONFIG_PACKAGE_trusted-firmware-a-an7583-bl31=y'
           fi
@@ -155,7 +155,7 @@ jobs:
           echo "=== Verified enabled profiles ==="
           grep "^CONFIG_TARGET_DEVICE_airoha_${{ matrix.subtarget }}_DEVICE_.*=y$" .config
           echo "=== Verified key options ==="
-          grep -E '^(CONFIG_LINUX_7_4|CONFIG_BPF_TOOLCHAIN|CONFIG_KERNEL_DEBUG_INFO_BTF|CONFIG_PACKAGE_dae=|CONFIG_PACKAGE_honk=|CONFIG_PACKAGE_luci-app-(dae|honk|airoha-npu)=|CONFIG_PACKAGE_samba4-server=|CONFIG_PACKAGE_tailscale=|CONFIG_PACKAGE_uboot|CONFIG_PACKAGE_.*trusted-firmware)' .config || true
+          grep -E '^(CONFIG_LINUX_7_4|CONFIG_BPF_TOOLCHAIN|CONFIG_KERNEL_DEBUG_INFO_BTF|CONFIG_PACKAGE_dae=|CONFIG_PACKAGE_honk=|CONFIG_PACKAGE_luci-app-(dae|honk|airoha-npu)=|CONFIG_PACKAGE_samba4-server=|CONFIG_PACKAGE_tailscale=|CONFIG_PACKAGE_u-boot-|CONFIG_PACKAGE_.*trusted-firmware)' .config || true
 
       - name: Download source packages
         run: |
