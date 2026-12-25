@@ -153,7 +153,8 @@
 
 - **Airoha AN7581 & AN7583（17 机型）**：[`.github/workflows/build-firmware.yml`](.github/workflows/build-firmware.yml)
 - **Realtek RTL9617C（10 机型 + `honk` `.apk`）**：[`.github/workflows/build-rtl9617c.yml`](.github/workflows/build-rtl9617c.yml)
-- **ZTE ZX279133/ZX279132（17 机型）+ ZX279128（ZXHN Z500）**：[`.github/workflows/build-zte.yml`](.github/workflows/build-zte.yml)
+- **ZTE ZX279133 / ZX279132（17 机型）**：[`.github/workflows/build-zte.yml`](.github/workflows/build-zte.yml)
+- **ZTE ZX279128（ZXHN Z500，ARMv7）**：[`.github/workflows/build-zx279128.yml`](.github/workflows/build-zx279128.yml)
 
 ---
 

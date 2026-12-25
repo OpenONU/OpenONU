@@ -200,7 +200,8 @@ Ported from `fxfall/ZWRT` to **Linux `7.4` Final** (`kernel2` + 8 MiB `openwrt` 
 ### 4.1 Automated Cloud Builds (GitHub Actions)
 - **Airoha AN7581 & AN7583 (17 profiles)**: [`.github/workflows/build-firmware.yml`](.github/workflows/build-firmware.yml)
 - **Realtek RTL9617C Fleet (10 profiles + `honk` `.apk`)**: [`.github/workflows/build-rtl9617c.yml`](.github/workflows/build-rtl9617c.yml)
-- **ZTE ZX279133/ZX279132 (17 profiles) + ZX279128 (ZXHN Z500)**: [`.github/workflows/build-zte.yml`](.github/workflows/build-zte.yml)
+- **ZTE ZX279133 / ZX279132 Fleet (17 profiles)**: [`.github/workflows/build-zte.yml`](.github/workflows/build-zte.yml)
+- **ZTE ZX279128 (ZXHN Z500, ARMv7)**: [`.github/workflows/build-zx279128.yml`](.github/workflows/build-zx279128.yml)
 
 ---
 

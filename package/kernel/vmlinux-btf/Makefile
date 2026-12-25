@@ -36,12 +36,17 @@ endef
 define Build/Prepare
 	rm -rf $(PKG_BUILD_DIR)
 	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) $(CURDIR)/src/shadow_btf_*.c $(PKG_BUILD_DIR)/
+	$(CP) $(CURDIR)/src/Kbuild $(CURDIR)/src/shadow_btf_*.c $(PKG_BUILD_DIR)/
 endef
 
 define Build/Compile
+	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)" shadow_btf_core.o
+	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)" shadow_btf_modules.o || \
+		{ echo "vmlinux-btf: optional shadow_btf_modules.o skipped (non-fatal)"; rm -f "$(PKG_BUILD_DIR)/shadow_btf_modules.o"; }
+	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)" shadow_btf_private.o || \
+		{ echo "vmlinux-btf: optional shadow_btf_private.o skipped (non-fatal)"; rm -f "$(PKG_BUILD_DIR)/shadow_btf_private.o"; }
 	$(SHELL) $(CURDIR)/files/build-btf.sh \
-		"$(LINUX_DIR)" "$(LINUX_KARCH)" "$(KERNEL_CROSS)" "$(PKG_BUILD_DIR)"
+		"$(KERNEL_CROSS)" "$(PKG_BUILD_DIR)"
 endef
 
 define Package/vmlinux-btf/install
