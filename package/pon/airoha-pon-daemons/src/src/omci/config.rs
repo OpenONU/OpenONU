@@ -171,6 +171,30 @@ fn hex_nibble(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+
+    #[test]
+    fn omcc_version_accepts_extended_hex_and_decimal_profiles() {
+        for (raw, expected) in [
+            ("0xb4", 0xb4),
+            ("0xB4", 0xb4),
+            ("180", 0xb4),
+            ("0xa0", 0xa0),
+            ("0xb0", 0xb0),
+            ("", 0xb0),
+            ("invalid", 0xb0),
+            ("0x00", 0xb0),
+        ] {
+            let config = PonConfig::parse(&format!(
+                "config omci 'line0_omci'\n\
+                 \toption line 'line0'\n\
+                 \toption omcc_version '{raw}'\n"
+            ))
+            .unwrap();
+            let identity =
+                IdentityConfig::from_section(config.linked_section("omci", "line0").unwrap());
+            assert_eq!(identity.omcc_version, expected, "raw={raw:?}");
+        }
+    }
 }
 
 #[cfg(test)]
