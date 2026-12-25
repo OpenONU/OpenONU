@@ -33,7 +33,7 @@
 +obj-$(CONFIG_PHY_AIROHA_USB)		+= phy-airoha-usb.o
 --- /dev/null
 +++ b/drivers/phy/airoha/phy-airoha-usb.c
-@@ -0,0 +1,596 @@
+@@ -0,0 +1,595 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Author: Christian Marangi <ansuelsmth@gmail.com>
@@ -454,10 +454,9 @@
 +{
 +	u32 sel;
 +
-+	/* Only USB2 supports PCIe mode */
-+	if (mode == PHY_MODE_PCIE &&
-+	    priv->serdes_port != AIROHA_SCU_SERDES_USB2)
-+		return -EINVAL;
++	/* Only USB2 shares the SerDes lane with PCIe */
++	if (priv->serdes_port != AIROHA_SCU_SERDES_USB2)
++		return mode == PHY_MODE_PCIE ? -EINVAL : 0;
 +
 +	if (mode == PHY_MODE_PCIE)
 +		sel = AIROHA_SCU_SSTR_USB_PCIE_SEL_PCIE;

@@ -1,7 +1,6 @@
-# Example dae configuration for Nokia XG-040G-MD / XG-040G-MF (AN7581 / AN7583)
+# Example dae configuration for OpenONU (Airoha AN7581/AN7583, RTL9617C, ZTE ZX279133)
 # Copy to /etc/dae/config.dae, chmod 0600 /etc/dae/config.dae, then enable:
 #   uci set dae.config.enabled='1' && uci commit dae && /etc/init.d/dae start
-# Note: Do NOT enable xray-tproxy at the same time as dae.
 # Note: When running dae, if direct traffic bypasses eBPF due to hardware flowtable
 # offload, disable flow_offloading_hw or keep only software/non-conflicting rules.
 

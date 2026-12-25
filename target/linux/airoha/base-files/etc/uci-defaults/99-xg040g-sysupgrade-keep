@@ -1,5 +1,5 @@
 #!/bin/sh
-# Ensure PON, IPTV, DAE, and Xray TPROXY configurations survive sysupgrade.
+# Ensure PON, IPTV, DAE, and Honk configurations survive sysupgrade.
 
 SYSUPGRADE_CONF="/etc/sysupgrade.conf"
 touch "$SYSUPGRADE_CONF"
@@ -10,8 +10,8 @@ for entry in \
 	/etc/config/cpufreq \
 	/etc/config/dae \
 	/etc/dae \
-	/etc/config/xray-tproxy \
-	/etc/xray
+	/etc/config/honk \
+	/etc/honk
 do
 	grep -Fxq "$entry" "$SYSUPGRADE_CONF" || echo "$entry" >> "$SYSUPGRADE_CONF"
 done

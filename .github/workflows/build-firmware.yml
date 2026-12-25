@@ -1,4 +1,4 @@
-name: Build OpenONU AN7581 & AN7583 Firmware (Linux 7.4 UBI .itb)
+name: Build OpenONU AN7581 & AN7583 Firmware (Linux 7.4)
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build ${{ matrix.name }} Fleet (Linux 7.4 .itb)
+    name: Build ${{ matrix.name }} Fleet (Linux 7.4)
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -39,6 +39,7 @@ jobs:
             devices: >-
               nokia_xg-040g-mf-ubi
               fiberhome_hg5580a-ubi
+              vsol_v2902a-s
 
     steps:
       - name: Free disk space on runner
@@ -81,11 +82,20 @@ jobs:
             sed -i 's/download-ci-llvm=true/download-ci-llvm=if-unchanged/g' feeds/packages/lang/rust/Makefile
           fi
 
-      - name: Configure multi-profile target (Linux 7.4 UBI .itb only, skip U-Boot)
+      - name: Configure multi-profile target (Linux 7.4)
         run: |
-          # Strip U-Boot ARTIFACTS in runner workspace only
-          sed -i '/^[[:space:]]*ARTIFACT\//d; /^[[:space:]]*ARTIFACTS[[:space:]]*:=/d' \
-            "target/linux/airoha/image/${{ matrix.subtarget }}.mk"
+          if [ "${{ matrix.subtarget }}" = "an7581" ]; then
+            # Skip U-Boot ARTIFACTS on AN7581 UBI .itb builds
+            sed -i '/^[[:space:]]*ARTIFACT\//d; /^[[:space:]]*ARTIFACTS[[:space:]]*:=/d' \
+              "target/linux/airoha/image/an7581.mk"
+          else
+            # On AN7583, skip Nokia preloader/bl31-uboot artifacts while keeping VSOL tcboot.bin/tclinux.bin
+            sed -i '/preloader\.bin\|bl31-uboot\.fip/d' \
+              "target/linux/airoha/image/an7583.mk"
+          fi
+
+          # Lean per-device exclusions for VSOL V2902A-S (32 MiB tclinux flash partition, no USB)
+          VSOL_LEAN_PKGS="-dae -dae-geoip -dae-geosite -honk -luci-app-dae -luci-app-honk -luci-lib-daeuniverse -luci-i18n-daeuniverse-zh-cn -v2ray-geoip -v2ray-geosite -tailscale -samba4-server -luci-app-samba4 -luci-i18n-samba4-zh-cn -wsdd2 -luci-app-hd-idle -luci-i18n-hd-idle-zh-cn -kmod-usb3 -kmod-usb-storage -kmod-usb-storage-uas -kmod-usb-storage-extras -usbutils -kmod-fs-ntfs3 -kmod-fs-exfat -kmod-fs-vfat -kmod-fs-ext4 -e2fsprogs"
 
           # Generate multi-profile .config with isolated per-device rootfs
           {
@@ -97,29 +107,55 @@ jobs:
             echo "CONFIG_TARGET_ROOTFS_SQUASHFS=y"
             for dev in ${{ matrix.devices }}; do
               echo "CONFIG_TARGET_DEVICE_airoha_${{ matrix.subtarget }}_DEVICE_${dev}=y"
-              echo "CONFIG_TARGET_DEVICE_PACKAGES_airoha_${{ matrix.subtarget }}_DEVICE_${dev}=\"\""
+              if [ "$dev" = "vsol_v2902a-s" ]; then
+                echo "CONFIG_TARGET_DEVICE_PACKAGES_airoha_${{ matrix.subtarget }}_DEVICE_${dev}=\"${VSOL_LEAN_PKGS}\""
+              else
+                echo "CONFIG_TARGET_DEVICE_PACKAGES_airoha_${{ matrix.subtarget }}_DEVICE_${dev}=\"\""
+              fi
             done
             cat configs/common.config
-            cat configs/kernel-7.4.config
           } > .config
 
           make defconfig
-          # Disable uboot-airoha & TFA packages while keeping uboot-envtools intact
-          sed -i -E 's/^(CONFIG_PACKAGE_(uboot-airoha|arm-trusted-firmware|trusted-firmware-a)[^=]*)=.*/# \1 is not set/' .config
+          if [ "${{ matrix.subtarget }}" = "an7581" ]; then
+            # Disable uboot-airoha & TFA packages on AN7581 while keeping uboot-envtools intact
+            sed -i -E 's/^(CONFIG_PACKAGE_(uboot-airoha|arm-trusted-firmware|trusted-firmware-a)[^=]*)=.*/# \1 is not set/' .config
+          else
+            # Keep uboot-airoha-an7583_vsol + TFA bl2/bl31 for VSOL V2902A-S; skip Nokia/RFB U-Boot
+            sed -i -E 's/^(CONFIG_PACKAGE_uboot-airoha-an7583_(nokia_xg-040g-mf|rfb))=.*/# \1 is not set/' .config
+          fi
           make defconfig
 
           # Hard assertions before spending build time
-          grep -q '^CONFIG_TESTING_KERNEL=y$' .config
-          grep -q '^CONFIG_TARGET_MULTI_PROFILE=y$' .config
-          grep -q '^CONFIG_TARGET_PER_DEVICE_ROOTFS=y$' .config
+          assert_cfg() { grep -q "^$1$" .config || { echo "MISSING CONFIG: $1"; grep "${1%%=*}" .config || true; exit 1; }; }
+          assert_cfg 'CONFIG_LINUX_7_4=y'
+          assert_cfg 'CONFIG_TARGET_MULTI_PROFILE=y'
+          assert_cfg 'CONFIG_TARGET_PER_DEVICE_ROOTFS=y'
+          assert_cfg 'CONFIG_PACKAGE_dae=y'
+          assert_cfg 'CONFIG_PACKAGE_honk=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-lib-daeuniverse=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-app-dae=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-app-honk=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-app-airoha-npu=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-nft-tproxy=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-nft-socket=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-nf-tproxy=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-nft-queue=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-nfnetlink-queue=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-tun=y'
+          if [ "${{ matrix.subtarget }}" = "an7583" ]; then
+            assert_cfg 'CONFIG_PACKAGE_uboot-airoha-an7583_vsol=y'
+            assert_cfg 'CONFIG_PACKAGE_trusted-firmware-a-an7583-bl2=y'
+            assert_cfg 'CONFIG_PACKAGE_trusted-firmware-a-an7583-bl31=y'
+          fi
           for dev in ${{ matrix.devices }}; do
-            grep -q "^CONFIG_TARGET_DEVICE_airoha_${{ matrix.subtarget }}_DEVICE_${dev}=y$" .config
+            assert_cfg "CONFIG_TARGET_DEVICE_airoha_${{ matrix.subtarget }}_DEVICE_${dev}=y"
           done
 
           echo "=== Verified enabled profiles ==="
           grep "^CONFIG_TARGET_DEVICE_airoha_${{ matrix.subtarget }}_DEVICE_.*=y$" .config
           echo "=== Verified key options ==="
-          grep -E '^(CONFIG_TESTING_KERNEL|CONFIG_BPF_TOOLCHAIN|CONFIG_KERNEL_DEBUG_INFO_BTF|CONFIG_PACKAGE_dae=|CONFIG_PACKAGE_samba4-server=|CONFIG_PACKAGE_tailscale=|CONFIG_PACKAGE_uboot|CONFIG_PACKAGE_.*trusted-firmware)' .config || true
+          grep -E '^(CONFIG_LINUX_7_4|CONFIG_BPF_TOOLCHAIN|CONFIG_KERNEL_DEBUG_INFO_BTF|CONFIG_PACKAGE_dae=|CONFIG_PACKAGE_honk=|CONFIG_PACKAGE_luci-app-(dae|honk|airoha-npu)=|CONFIG_PACKAGE_samba4-server=|CONFIG_PACKAGE_tailscale=|CONFIG_PACKAGE_uboot|CONFIG_PACKAGE_.*trusted-firmware)' .config || true
 
       - name: Download source packages
         run: |
@@ -131,28 +167,36 @@ jobs:
           env -u CI -u GITHUB_ACTIONS make -j$(nproc) || env -u CI -u GITHUB_ACTIONS make -j1 V=s
           df -h
 
-      - name: Collect .itb UBI firmware images
+      - name: Collect firmware images
         run: |
           mkdir -p release_out
-          find "bin/targets/airoha/${{ matrix.subtarget }}" -maxdepth 1 -type f -name '*.itb' -exec cp -v {} release_out/ \;
+          find "bin/targets/airoha/${{ matrix.subtarget }}" -maxdepth 1 -type f \
+            \( -name '*.itb' -o -name '*vsol_v2902a-s*.bin' \) \
+            -exec cp -v {} release_out/ \;
           ls -lh release_out/
           test -n "$(ls -A release_out/*.itb 2>/dev/null)"
+          if [ "${{ matrix.subtarget }}" = "an7583" ]; then
+            test -n "$(ls -A release_out/*vsol_v2902a-s*tcboot.bin 2>/dev/null)"
+            test -n "$(ls -A release_out/*vsol_v2902a-s*tclinux.bin 2>/dev/null)"
+            test -n "$(ls -A release_out/*vsol_v2902a-s*squashfs-sysupgrade.bin 2>/dev/null)"
+            test -n "$(ls -A release_out/*vsol_v2902a-s*initramfs-uImage.itb 2>/dev/null)"
+          fi
 
-      - name: Upload .itb firmware artifacts
+      - name: Upload firmware artifacts
         uses: actions/upload-artifact@v6
         with:
           name: firmware-${{ matrix.artifact }}
-          path: release_out/*.itb
+          path: release_out/*
           retention-days: 7
 
   release:
-    name: Publish GitHub Release (All AN7581 & AN7583 .itb)
+    name: Publish GitHub Release (All AN7581 & AN7583 Linux 7.4)
     needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - name: Download built .itb firmware
+      - name: Download built firmware
         uses: actions/download-artifact@v6
         with:
           pattern: firmware-*
@@ -162,7 +206,7 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: release_assets
         run: |
-          sha256sum *.itb > SHA256SUMS.txt
+          sha256sum *.itb *.bin > SHA256SUMS.txt
           ls -lh
           cat SHA256SUMS.txt
 
@@ -171,24 +215,25 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v$(date -u +%Y%m%d)-r${{ github.run_number }}"
-          TITLE="OpenONU AN7581 & AN7583 Fleet (Linux 7.4 UBI .itb) - $(date -u +%Y-%m-%d)"
+          TITLE="OpenONU AN7581 & AN7583 Fleet (Linux 7.4 Final) - $(date -u +%Y-%m-%d)"
           cat << 'NOTES' > release_notes.md
-          ### OpenONU Firmware Build Summary
-          - **Kernel**: Linux 7.4 (`CONFIG_TESTING_KERNEL=y`)
-          - **Format**: UBI FIT `.itb` (`sysupgrade.itb` and `recovery.itb`, U-Boot build skipped)
-          - **Features**: PON Stack, DAE eBPF/BTF, FullCone NAT, USB 3.0 + Samba 4, WireGuard, Tailscale, OpenONU LuCI Theme (Default) + Simplified Chinese
+          ### OpenONU Airoha AN7581 & AN7583 Firmware Build Summary
+          - **Kernel**: **Linux 7.4 Final** (`linux-7.4.tar.xz`, upgraded from 7.4-rc6)
+          - **Format**: UBI FIT `.itb` (`sysupgrade.itb` and `recovery.itb`) for Nokia / FiberHome / Gemtek / ZNXT / UnionMan / H3C; plus stock-compatible `tcboot.bin` / `tclinux.bin` / `squashfs-sysupgrade.bin` / `initramfs-uImage.itb` for **VSOL V2902A-S**
+          - **Features**: Native PON Stack, **Native L2B Bridged PPPoE PPE Hardware Offload**, **DAE v2.1.3 + Honk v0.1.0-beta.8 (embedded doona UI + Clash/Native API)** + `luci-app-dae` / `luci-app-honk`, **`luci-app-airoha-npu` v1.4.0** (NPU / FE / PPE / PLL Status & Overclock), FullCone NAT, Native nftables TPROXY / Socket / NFQUEUE / TUN kmods, USB 3.0 + Universal Auto-Mount + Samba 4, WireGuard, Tailscale, OpenONU LuCI Theme + Live 4-Chart Homepage Telemetry + Simplified Chinese
 
-          ### Key Fixes in This Build
-          - **Live Homepage Telemetry Dashboard**: Added 4 HiDPI smooth spline history charts on the LuCI homepage (Real-Time Network Speed RX/TX, CPU Temperature, CPU Frequency, Memory Usage) + active conntrack indicator backed by a 4-minute RAM ring buffer (`luci.openonu`).
-          - **Default Max Conntrack Increased to `65536`**: Raised `net.netfilter.nf_conntrack_max=65536` out of the box across all targets.
-          - **OpenONU Theme Fixes (`luci-theme-openonu`)**: Fixed modal dropdown clipping/upward height collapse, multi-column table right-edge overflow, dark-mode `zonebadge` contrast, and `Save & Apply` ComboButton sizing.
-          - **SkyHigh SPI-NAND (`S35ML01G3/02G3/04G3`) Premature Ready Workaround**: Eliminates spurious UBI bit-flip warnings and unnecessary PEB scrubbing on Nokia XG-040G-MD / XG-040G-TF / XG-040G-MF (`SPINAND_PREMATURE_READY_QUIRK` + 15-25 us settle confirmation across read/write/erase/reset).
-          - **XG-PON Multicast GEM Hardware Gate (`multicast_gem_rx`)**: Automatically closes multicast GEM reception at the silicon MAC level when no active IGMP/MLD multicast subscribers exist on `pon0` (with hitless multicast-only updates that never drop PPPoE, plus automatic L2 IPTV bridge synergy), stopping unsolicited OLT garbage multicast floods on HG5585F and other AN758x boards.
-          - **IPTV 802.1p Egress QoS & Non-Destructive Boot**: Properly configures egress VLAN PCP priority mapping (`omcproxy` + `luci-app-iptv`) without wiping user WAN/LAN settings on boot.
-          - **PON Stack & LuCI Fixes**: Fixed CTC 2.1/3.0 OAM serial reporting (`airoha-pon-daemons`), SFP TX power/DDM telemetry, LOID/SN persistence, and LuCI PON configuration validation.
+          ### Key Upgrades & Fixes in This Release
+          - **Upgraded to Linux 7.4 Final**: Unified mainline Linux 7.4 stable release across all Airoha AN7581 & AN7583 boards.
+          - **Native L2B Bridge & Bridged PPPoE Hardware Offload (`999-04`)**: Enables native `L2B` PPE hardware offload on BOTH AN7581 and AN7583 for VLAN-aware bridges (`pon0:t <-> lanX:t`), VLAN-subinterface bridges (`pon0.VID <-> lanX`), DSA switch ports (`lan2..lan4`), and pure L2 bridge setups (initializing NPU on `FLOW_BLOCK_BIND`), fixing high CPU usage and sub-line-rate throughput in bridge / downstream-PPPoE modes.
+          - **New Board: VSOL V2902A-S (`vsol_v2902a-s`, AN7583)**: Full support with 1GbE + 10G SFP+ + EN7572 XG/XGS-PON, fallback BoB calibration firmware, U-Boot `an7583_vsol`, and lean 32 MiB-safe `tclinux.bin` / `tcboot.bin` / `sysupgrade.bin` / `initramfs-uImage.itb`.
+          - **USB 3.0 & Universal Auto-Mount Fixed**: Fixed AN7581 (`an7581.dtsi` + `220-07` SerDes mux guard) and AN7583 (`an7583.dtsi` + `607-02` USB3 SerDes switch) so USB 3.0 SuperSpeed ports enumerate reliably, and enabled `anon_mount=1` / `auto_mount=1` / `auto_swap=1` in default `fstab` so USB drives auto-mount on plug-in.
+          - **Added `luci-app-airoha-npu` v1.4.0 + `/dev/mem` + BusyBox `devmem`**: Real-time NPU status, Frame Engine counters, PPE offload table viewer, and CPU frequency/PLL status in LuCI (`Status -> Airoha SoC`).
+          - **DAE + Honk eBPF Ecosystem**: Upgraded `dae` v2.1.3 with `luci-app-dae`, added `daeuniverse/honk` v0.1.0-beta.8 (`honk-core` with embedded `doona` Web UI at `:9527` + Clash API + NFQUEUE) and `luci-app-honk`, while keeping all native nftables TPROXY / socket / TUN / NFQUEUE kernel modules intact.
+          - **XG-PON O5 Deactivate / Huawei OLT PLOAMd Hardening**: Properly ACKs zero-delta unicast `Ranging_Time` in O5, handles `Sleep_Allow` (`0x12`) and `Change_Power_Level` (`0x1a`), and adds dedicated unmasked unicast reject logging.
+          - **Retained Fixes**: SkyHigh SPI-NAND premature-ready quirk, XG-PON `multicast_gem_rx` hardware gate, default `nf_conntrack_max=65536`, 4-chart LuCI telemetry dashboard, and OpenONU theme fixes.
 
           ### Supported Targets
-          #### AN7581 (`airoha/an7581`)
+          #### AN7581 (`airoha/an7581`, 14 Profiles)
           - Nokia XG-040G-MD (`nokia_xg-040g-md-ubi` & `nokia_xg-040g-md-ubi-usb-sfp`)
           - Nokia XG-040G-TF (`nokia_xg-040g-tf-ubi`)
           - Gemtek XG2010G (`gemtek_xg2010g`)
@@ -199,9 +244,10 @@ jobs:
           - UnionMan UNG00A (`unionman_ung00a`)
           - H3C HM2004-DU (`h3c_hm2004-du`)
 
-          #### AN7583 (`airoha/an7583`)
+          #### AN7583 (`airoha/an7583`, 3 Profiles)
           - Nokia XG-040G-MF (`nokia_xg-040g-mf-ubi`)
           - FiberHome HG5580A / HG5380A (`fiberhome_hg5580a-ubi`)
+          - VSOL V2902A-S (`vsol_v2902a-s` — lean 32 MiB profile: `tcboot.bin`, `tclinux.bin`, `squashfs-sysupgrade.bin`, `initramfs-uImage.itb`)
 
           > **Note**: Always back up vendor calibration partitions (`factory` / `bosa` / `ri` / `reservearea`) and verify `SHA256SUMS.txt` before flashing. Built from commit `${{ github.sha }}`.
           NOTES

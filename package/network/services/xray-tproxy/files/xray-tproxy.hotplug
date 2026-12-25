@@ -1,8 +1,0 @@
-#!/bin/sh
-# Refresh WAN IP bypass sets when interfaces come up or renew addresses.
-
-[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
-[ "$INTERFACE" = "loopback" ] && exit 0
-
-/etc/init.d/xray-tproxy running && /etc/init.d/xray-tproxy apply_rules >/dev/null 2>&1 || true
-exit 0

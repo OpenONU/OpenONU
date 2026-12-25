@@ -154,6 +154,8 @@ void airoha_xpon_clear_assignment(struct airoha_xpon *xpon)
 #define AIROHA_XGPON_PLOAMD_REQUEST_REGISTRATION 0x09
 #define AIROHA_XGPON_PLOAMD_ASSIGN_ALLOC_ID      0x0a
 #define AIROHA_XGPON_PLOAMD_KEY_CONTROL          0x0d
+#define AIROHA_XGPON_PLOAMD_SLEEP_ALLOW          0x12
+#define AIROHA_XGPON_PLOAMD_CHANGE_POWER_LEVEL   0x1a
 #define AIROHA_XGPON_PLOAMU_REGISTRATION         0x02
 #define AIROHA_XGPON_PLOAMU_KEY_REPORT           0x05
 #define AIROHA_XGPON_PLOAMU_ACKNOWLEDGE          0x09
@@ -1418,7 +1420,7 @@ static int airoha_xpon_accept_ranging_time(struct airoha_xpon *xpon,
 	}
 	airoha_xgpon_write(xpon, AIROHA_XGPON_EQD, xpon->eqd);
 
-	if (dest == xpon->onu_id && eqd)
+	if (dest == xpon->onu_id)
 		return airoha_xpon_send_ack(xpon, message[3],
 		                             AIROHA_XGPON_PLOAM_ACK_OK);
 	return 0;
@@ -1500,6 +1502,24 @@ static int airoha_xpon_handle_ploamd(struct airoha_xpon *xpon,
 	case AIROHA_XGPON_PLOAMD_KEY_CONTROL:
 		ret = airoha_xpon_handle_key_control(xpon, message);
 		break;
+	case AIROHA_XGPON_PLOAMD_SLEEP_ALLOW:
+		if (dest == xpon->onu_id && xpon->onu_state == AIROHA_XGPON_O5)
+			ret = airoha_xpon_send_ack(xpon, message[3],
+			                           AIROHA_XGPON_PLOAM_ACK_OK);
+		else if (airoha_xpon_is_broadcast(xpon, dest))
+			ret = 0;
+		else
+			ret = -EADDRNOTAVAIL;
+		break;
+	case AIROHA_XGPON_PLOAMD_CHANGE_POWER_LEVEL:
+		if (dest == xpon->onu_id && xpon->onu_state == AIROHA_XGPON_O5)
+			ret = airoha_xpon_send_ack(xpon, message[3],
+			                           AIROHA_XGPON_PLOAM_ACK_OK);
+		else if (airoha_xpon_is_broadcast(xpon, dest))
+			ret = 0;
+		else
+			ret = -EADDRNOTAVAIL;
+		break;
 	case AIROHA_XGPON_PLOAMD_DEACTIVATE:
 		if (dest != xpon->onu_id && dest != AIROHA_XGPON_BROADCAST_ID &&
 		    dest != AIROHA_XGPON_ALL_ONU_ID)
@@ -1533,6 +1553,7 @@ unsigned int airoha_xpon_drain_ploamd(struct airoha_xpon *xpon)
 	for (count = 0; count < AIROHA_XGPON_PLOAMD_MAX_DRAIN; count++) {
 		u8 message[AIROHA_XGPON_PLOAMD_BYTES];
 		u32 fifo_status, word;
+		u16 dest;
 		int ret;
 		unsigned int i, used;
 
@@ -1553,15 +1574,26 @@ unsigned int airoha_xpon_drain_ploamd(struct airoha_xpon *xpon)
 			message[i * 4 + 3] = word;
 		}
 
+		dest = get_unaligned_be16(message);
 		ret = airoha_xpon_handle_ploamd(xpon, message);
-		dev_info_ratelimited(
-			xpon->dev,
-			"PLOAMd: dest=%u, msg-id=0x%02x, seq=%u, mic=%s, result=%d\n",
-			(message[0] << 8) | message[1], message[2], message[3],
-			message[AIROHA_XGPON_PLOAMD_BYTES - 1] & BIT(0) ?
-				"valid" :
-				"invalid",
-			ret);
+		if (ret && dest == xpon->onu_id)
+			dev_warn_ratelimited(
+				xpon->dev,
+				"PLOAMd unicast rejected: dest=%u, msg-id=0x%02x, seq=%u, mic=%s, result=%d, data=%*phN\n",
+				dest, message[2], message[3],
+				message[AIROHA_XGPON_PLOAMD_BYTES - 1] & BIT(0) ?
+					"valid" :
+					"invalid",
+				ret, 12, message + 4);
+		else
+			dev_info_ratelimited(
+				xpon->dev,
+				"PLOAMd: dest=%u, msg-id=0x%02x, seq=%u, mic=%s, result=%d\n",
+				dest, message[2], message[3],
+				message[AIROHA_XGPON_PLOAMD_BYTES - 1] & BIT(0) ?
+					"valid" :
+					"invalid",
+				ret);
 
 		if (fifo_status & AIROHA_XGPON_PLOAMD_FIFO_OVERRUN)
 			dev_warn_ratelimited(xpon->dev,

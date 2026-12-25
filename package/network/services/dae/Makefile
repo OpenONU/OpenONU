@@ -80,6 +80,23 @@ define Package/dae/conffiles
 /etc/config/dae
 endef
 
+define Package/dae/preinst
+#!/bin/sh
+[ -z "$${IPKG_INSTROOT}" ] || exit 0
+enabled="$$(uci -q get dae.config.enabled)"
+[ -z "$$enabled" ] || echo "$$enabled" > /tmp/dae-autostart
+exit 0
+endef
+
+define Package/dae/postinst
+#!/bin/sh
+[ -z "$${IPKG_INSTROOT}" ] || exit 0
+case "$$(uci -q get dae.config.enabled)" in
+1|on|true|yes|enabled) /etc/init.d/dae restart ;;
+esac
+exit 0
+endef
+
 DAE_CFLAGS:=-O2 -Wall -Werror -DMAX_MATCH_SET_LEN=1024
 
 DAE_GOEXPERIMENT:=newinliner,simd,heapminimum512kib,randomizedheapbase64
@@ -126,6 +143,7 @@ define Package/dae/install
 	$(INSTALL_BIN) $(GO_PKG_BUILD_BIN_DIR)/dae $(1)/usr/bin/dae
 
 	$(INSTALL_DIR) $(1)/etc/dae
+	$(INSTALL_CONF) $(PKG_BUILD_DIR)/example.dae $(1)/etc/dae/config.dae
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/example.dae $(1)/etc/dae/example.dae
 	$(INSTALL_DATA) $(CURDIR)/files/config.dae.example $(1)/etc/dae/config.dae.example
 
@@ -134,6 +152,9 @@ define Package/dae/install
 
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) $(CURDIR)/files/dae.init $(1)/etc/init.d/dae
+
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) $(CURDIR)/files/dae.uci-defaults $(1)/etc/uci-defaults/90-dae-autostart
 endef
 
 define Package/dae-geoip/install

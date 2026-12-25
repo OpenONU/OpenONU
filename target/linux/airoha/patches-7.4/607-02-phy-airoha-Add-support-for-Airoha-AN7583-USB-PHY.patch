@@ -33,7 +33,7 @@
 +obj-$(CONFIG_PHY_AIROHA_AN7583_USB)	+= phy-airoha-an7583-usb.o
 --- /dev/null
 +++ b/drivers/phy/airoha/phy-airoha-an7583-usb.c
-@@ -0,0 +1,1650 @@
+@@ -0,0 +1,1659 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Author: Christian Marangi <ansuelsmth@gmail.com>
@@ -911,11 +911,20 @@
 +
 +static int an7583_usb_phy_u3_init(struct phy *phy)
 +{
++	struct an7583_usb_phy_instance *instance = phy_get_drvdata(phy);
 +	struct an7583_usb_phy_priv *priv;
 +	struct device *dev;
 +
 +	dev = phy->dev.parent;
 +	priv = dev_get_drvdata(dev);
++
++	/* xhci-mtk calls phy_init() without phy_set_mode(); ensure the shared
++	 * SSUSB/HSGMII SerDes lane is switched to USB before U3 calibration.
++	 */
++	if (instance->scu)
++		regmap_update_bits(instance->scu, AIROHA_SCU_SSR3,
++				   AIROHA_SCU_SSUSB_HSGMII_SEL,
++				   AIROHA_SCU_SSUSB_HSGMII_SEL_USB);
 +
 +	/* Digital CLK trigger reverse */
 +	regmap_clear_bits(priv->regs[AIROHA_USB_PHY_PMA], AIROHA_USB_PMA_PON_RXFEDIG_CTRL_0,

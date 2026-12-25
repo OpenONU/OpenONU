@@ -678,7 +678,7 @@
 			};
 
 			usb0_u3: usb3-phy {
-				phys = <&scuclk AIROHA_SCU_SERDES_USB1>;
+				airoha,scu = <&scuclk>;
 
 				#phy-cells = <1>;
 			};

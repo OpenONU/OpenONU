@@ -10,6 +10,7 @@
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
+#include <linux/property.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/jiffies.h>
@@ -358,8 +359,19 @@ out_release:
 	return ret;
 }
 
+static bool en7572_bob_is_blank(const u8 *buf, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		if (buf[i] != 0xff && buf[i] != 0x00)
+			return false;
+	return true;
+}
+
 static int en7572_load_bob(struct device *dev, struct en7572 *en)
 {
+	const char *fw_name = NULL;
 	struct nvmem_cell *cell;
 	void *data;
 	size_t size;
@@ -381,9 +393,9 @@ static int en7572_load_bob(struct device *dev, struct en7572 *en)
 
 		dev_warn(
 			dev,
-			"PON calibration NVMEM is unavailable (%d); using erased stock-compatible BOB\n",
+			"PON calibration NVMEM is unavailable (%d); checking fallback BOB\n",
 			ret);
-		goto validate;
+		goto try_fw_fallback;
 	}
 
 	data = nvmem_cell_read(cell, &size);
@@ -394,23 +406,41 @@ static int en7572_load_bob(struct device *dev, struct en7572 *en)
 
 		dev_warn(
 			dev,
-			"failed to read EN7572 calibration backup (%d); using erased stock-compatible BOB\n",
+			"failed to read EN7572 calibration backup (%d); checking fallback BOB\n",
 			ret);
-		goto validate;
+		goto try_fw_fallback;
 	}
 
 	if (size != EN7572_BOB_SIZE) {
 		dev_warn(
 			dev,
-			"BOSA data size is %zu, expected %u; using erased stock-compatible BOB\n",
+			"BOSA data size is %zu, expected %u; checking fallback BOB\n",
 			size, EN7572_BOB_SIZE);
 		kfree(data);
-		goto validate;
+		goto try_fw_fallback;
+	}
+
+	if (en7572_bob_is_blank(data, EN7572_BOB_SIZE)) {
+		dev_warn(dev, "EN7572 calibration NVMEM is blank; checking fallback BOB\n");
+		kfree(data);
+		goto try_fw_fallback;
 	}
 
 	memcpy(en->bob, data, EN7572_BOB_SIZE);
 	kfree(data);
 	loaded = true;
+
+try_fw_fallback:
+	if (!loaded &&
+	    !device_property_read_string(dev, "firmware-name", &fw_name) &&
+	    fw_name && fw_name[0]) {
+		ret = en7572_load_blob(dev, fw_name, en->bob, EN7572_BOB_SIZE);
+		if (!ret) {
+			dev_info(dev, "loaded EN7572 fallback BOB firmware %s\n",
+				 fw_name);
+			loaded = true;
+		}
+	}
 
 validate:
 	en->bob_a0_valid = en7572_bob_table_valid(en->bob);

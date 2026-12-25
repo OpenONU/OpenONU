@@ -127,7 +127,7 @@ define Kernel/Configure/Default
 		cp $(LINUX_DIR)/.config.set $(LINUX_DIR)/.config; \
 		cp $(LINUX_DIR)/.config.set $(LINUX_DIR)/.config.prev; \
 	}
-	$(if $(CONFIG_TESTING_KERNEL),$(_SINGLE) $(KERNEL_MAKE) olddefconfig >/dev/null && cp $(LINUX_DIR)/.config $(LINUX_DIR)/.config.set)
+	$(if $(or $(CONFIG_TESTING_KERNEL),$(filter 7.4,$(KERNEL_PATCHVER))),$(_SINGLE) $(KERNEL_MAKE) olddefconfig >/dev/null && cp $(LINUX_DIR)/.config $(LINUX_DIR)/.config.set)
 	$(_SINGLE) [ -d $(LINUX_DIR)/user_headers ] || $(KERNEL_MAKE) $(if $(findstring uml,$(BOARD)),ARCH=$(ARCH)) INSTALL_HDR_PATH=$(LINUX_DIR)/user_headers headers_install
 	grep '=[ym]' $(LINUX_DIR)/.config.set | LC_ALL=C sort | $(MKHASH) md5 > $(LINUX_DIR)/.vermagic
 endef

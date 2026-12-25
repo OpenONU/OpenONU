@@ -15,6 +15,9 @@ nokia,xg-040g-mf-ubi)
 	ucidef_set_led_netdev "lan3" "lan3" "mt7530-0:0b:green:lan-3" "lan3" "link tx rx"
 	ucidef_set_led_netdev "lan4" "lan4" "mt7530-0:0c:green:lan-4" "lan4" "link tx rx"
 	;;
+vsol,v2902a-s)
+	ucidef_set_led_netdev "sfp" "sfp" "green:sfp" "eth1" "link tx rx"
+	;;
 esac
 
 board_config_flush

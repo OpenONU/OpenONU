@@ -44,10 +44,7 @@ jobs:
           clang --version
           ld.lld --version
           llvm-objcopy --version
-          pahole --version || true
-          if command -v rustup >/dev/null 2>&1; then
-            rustup target add aarch64-unknown-linux-musl
-          fi
+          pahole --version
 
       - name: Update, patch, and install feeds
         run: |
@@ -117,7 +114,18 @@ jobs:
           assert_cfg 'CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024'
           assert_not_set 'CONFIG_KERNEL_DEBUG_INFO'
           assert_not_set 'CONFIG_KERNEL_DEBUG_INFO_BTF'
-          assert_not_set 'CONFIG_PACKAGE_dae'
+          assert_cfg 'CONFIG_PACKAGE_vmlinux-btf=y'
+          assert_cfg 'CONFIG_PACKAGE_dae=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-lib-daeuniverse=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-app-dae=y'
+          assert_cfg 'CONFIG_PACKAGE_honk=m'
+          assert_cfg 'CONFIG_PACKAGE_luci-app-honk=m'
+          assert_cfg 'CONFIG_PACKAGE_kmod-nft-tproxy=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-nft-socket=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-nf-tproxy=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-nft-queue=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-nfnetlink-queue=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-tun=y'
           assert_cfg 'CONFIG_PACKAGE_rtl9617c-pon-control=y'
           assert_cfg 'CONFIG_PACKAGE_rtl9617c-pe-offload=y'
           assert_cfg 'CONFIG_PACKAGE_kmod-rtl9617c-dpi=y'
@@ -143,7 +151,7 @@ jobs:
           echo "=== Verified enabled RTL9617C profiles ==="
           grep '^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_.*=y$' .config
           echo "=== Verified key options ==="
-          grep -E '^(CONFIG_LINUX_7_4|CONFIG_TARGET_INITRAMFS_COMPRESSION_|CONFIG_KERNEL_DEBUG_INFO|CONFIG_PACKAGE_rtl9617c-|CONFIG_PACKAGE_kmod-rtl9617c-|CONFIG_PACKAGE_kmod-rtw89-|CONFIG_PACKAGE_kmod-nft-fullcone|CONFIG_PACKAGE_openwrt-fttr|CONFIG_PACKAGE_tailscale=)' .config || true
+          grep -E '^(CONFIG_LINUX_7_4|CONFIG_TARGET_INITRAMFS_COMPRESSION_|CONFIG_KERNEL_DEBUG_INFO|CONFIG_KERNEL_BPF_EVENTS|CONFIG_PACKAGE_vmlinux-btf|CONFIG_PACKAGE_dae=|CONFIG_PACKAGE_honk=|CONFIG_PACKAGE_luci-app-(dae|honk)=|CONFIG_PACKAGE_rtl9617c-|CONFIG_PACKAGE_kmod-rtl9617c-|CONFIG_PACKAGE_kmod-rtw89-|CONFIG_PACKAGE_kmod-nft-fullcone|CONFIG_PACKAGE_openwrt-fttr|CONFIG_PACKAGE_tailscale=)' .config || true
 
       - name: Download source packages
         run: |
@@ -155,16 +163,20 @@ jobs:
           env -u CI -u GITHUB_ACTIONS make -j$(nproc) || env -u CI -u GITHUB_ACTIONS make -j1 V=s
           df -h
 
-      - name: Collect and verify FIT .itb firmware images (U-Boot window & driver gate)
+      - name: Collect and verify FIT .itb images + honk .apk packages (U-Boot window & driver gate)
         run: |
           mkdir -p release_out
           find "bin/targets/rtl9617c/generic" -maxdepth 1 -type f -name '*.itb' -exec cp -v {} release_out/ \;
+          # Collect honk + luci-app-honk .apk packages for 1-click UBIFS overlay install
+          find "bin/packages" -type f \( -name 'honk-*.apk' -o -name 'luci-app-honk-*.apk' \) -exec cp -v {} release_out/ \;
           ls -lh release_out/
           COUNT=$(ls -1 release_out/*-sysupgrade.itb 2>/dev/null | wc -l)
           INIT_COUNT=$(ls -1 release_out/*-initramfs-recovery.itb 2>/dev/null | wc -l)
           echo "Built sysupgrade .itb count: $COUNT, initramfs .itb count: $INIT_COUNT"
           test "$COUNT" -eq 10
           test "$INIT_COUNT" -eq 10
+          test -n "$(ls -A release_out/honk-*.apk 2>/dev/null)"
+          test -n "$(ls -A release_out/luci-app-honk-*.apk 2>/dev/null)"
 
           # Hard gate: every .itb must fit below the 48 MiB rtl9617c-uboot
           # unzip_src (0x05000000) -> KERNEL_LOADADDR (0x08000000) window,
@@ -233,21 +245,21 @@ jobs:
           print("ALL RTL9617C BINARY & U-BOOT WINDOW GATES PASSED!")
           PY
 
-      - name: Upload RTL9617C .itb firmware artifacts
+      - name: Upload RTL9617C firmware & honk .apk artifacts
         uses: actions/upload-artifact@v6
         with:
           name: firmware-rtl9617c-linux74
-          path: release_out/*.itb
+          path: release_out/*
           retention-days: 7
 
   release:
-    name: Publish GitHub Release (All 10 RTL9617C Linux 7.4 .itb)
+    name: Publish GitHub Release (All 10 RTL9617C Linux 7.4 .itb + honk .apk)
     needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - name: Download built .itb firmware
+      - name: Download built RTL9617C firmware
         uses: actions/download-artifact@v6
         with:
           name: firmware-rtl9617c-linux74
@@ -256,7 +268,7 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: release_assets
         run: |
-          sha256sum *.itb > SHA256SUMS.txt
+          sha256sum *.itb *.apk > SHA256SUMS.txt
           ls -lh
           cat SHA256SUMS.txt
 
@@ -265,17 +277,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="rtl9617c-v$(date -u +%Y%m%d)-r${{ github.run_number }}"
-          TITLE="OpenONU RTL9617C Fleet (Linux 7.4-rc6 FIT .itb) - $(date -u +%Y-%m-%d)"
+          TITLE="OpenONU RTL9617C Fleet (Linux 7.4 Final FIT .itb) - $(date -u +%Y-%m-%d)"
           cat << 'NOTES' > release_notes.md
           ### OpenONU RTL9617C Firmware Build Summary
-          - **Kernel**: Linux 7.4-rc6 (`target/linux/rtl9617c`, all platform drivers & patches ported from `lyq1996/rtl9617c-openwrt` + `crysister/rtl9617c-immortalwrt`)
-          - **Critical Boot & Hardware Fixes Included**:
-            - Fixed Linux 7.4 `drivers/pinctrl/Makefile` gating so `pinctrl-taurus` (`realtek,taurus-pinctrl`) is properly linked into the kernel `Image` (fixing GPIO, LEDs, Reset key, PCIe Wi-Fi, I2C/BOSA, PON, and USB probe).
-            - Enforced strict RTL9617C U-Boot memory-window compliance: every `.itb` (both `sysupgrade.itb` and `initramfs-recovery.itb`) is strictly `< 48 MiB` (below `0x08000000 - 0x05000000`) and uncompressed kernel `Image` is strictly `< 16 MiB` (below `0x09000000` NI packet memory).
-            - Synced latest upstream fixes: OEM `ca-ne` quad GPHY `revB` MCU voltage & SRAM patches (`ocp_timeout=0xff`, fixing `lan2..lan4` link negotiation on Youhua PT1570/PT1500), Winbond `W25N04KVZEIR` 512 MiB NAND geometry fix, WDS `AP_VLAN` flowtable fallback, and TYFCA1 `700 MHz` default CPU OPP.
-            - **OpenONU Platform Upgrades**: Default `net.netfilter.nf_conntrack_max=65536`, live 4-chart LuCI homepage telemetry dashboard (Real-Time Network Speed RX/TX, CPU Temperature, CPU Frequency, Memory Usage), and OpenONU theme dropdown/table layout fixes.
-          - **Format**: FIT `.itb` (`-squashfs-sysupgrade.itb` and `-initramfs-recovery.itb`)
-          - **Hardware Stack**: 10G EPON / XG(S)-PON + BOSA DDMI, Dual-core 800 MHz Taroko MIPS PE0/PE1 (`pe-offload.bin` + `pe-radio.bin` WFO), RTL8852CE + RTL8192XBE AP firmware 0.27.112 + shared-LED, L2/L3 FE + TE 8-VoQ + POL1/POL2 + WRED, L2TP/PPTP/DS-Lite/6RD/macvlan hardware offload, Native ARM64 FXS, First-packet L7 DPI (`kmod-rtl9617c-dpi`), FullCone NAT (hashed O(1) + batched GC), Tailscale, WireGuard, Samba 4, OpenONU LuCI Theme + Simplified Chinese
+          - **Kernel**: **Linux 7.4 Final** (`linux-7.4.tar.xz`, upgraded from 7.4-rc6; all platform drivers & patches ported from `lyq1996/rtl9617c-openwrt` + `crysister/rtl9617c-immortalwrt`)
+          - **NEW: DAE v2.1.3 + Detached CO-RE BTF (`vmlinux-btf`) + Honk v0.1.0-beta.8 (`.apk`)**:
+            - Baked **`dae` v2.1.3** + **`luci-app-dae`** + **`luci-lib-daeuniverse`** + detached CO-RE BTF (**`vmlinux-btf`** at `/usr/lib/debug/boot/vmlinux*`, ~220 KiB) + ALL eBPF/NFQUEUE/TPROXY/Socket/TUN kernel modules directly into every `.itb` while keeping uncompressed kernel `Image < 16 MiB` and every `.itb < 48 MiB` (strict Plan A U-Boot safety!).
+            - Because RTL9617C U-Boot enforces a hard 48 MiB FIT ceiling, **`honk` v0.1.0-beta.8** (with embedded `doona` UI + Clash/Native API) and **`luci-app-honk`** are compiled and attached directly to this Release as `.apk` packages for instant 1-command installation onto the writable UBIFS `rootfs_data` overlay (`apk add --allow-untrusted honk-*.apk luci-app-honk-*.apk`) — zero extra dependencies needed!
+          - **Synced Latest Upstream RTL9617C Fixes (2026-12-25)**:
+            - Default `ace_rx=0` non-ACE WFO RX / WAN DeepQ path (`fa50042e2e`), eliminating ACE cache-coherency instability under heavy Wi-Fi/WAN load.
+            - Per-channel indirect register serialization locks (`2a59bb4941`, `ni_ind.c`), preventing concurrent indirect register corruption across NI/FE/L2/L3/PON/QoS paths.
+            - Universal USB storage auto-mount (`fstab` `anon_mount=1` / `auto_mount=1` / `auto_swap=1`).
+          - **Retained Boot & Hardware Fixes**: `pinctrl-taurus` built-in, OEM `ca-ne` quad GPHY `revB` MCU voltage & SRAM `vpatch`, Winbond `W25N04KVZEIR` 512 MiB NAND fix, WDS `AP_VLAN` flowtable fallback, TYFCA1 700 MHz default OPP, `nf_conntrack_max=65536`, 4-chart live LuCI telemetry dashboard, and OpenONU theme fixes.
+          - **Format**: FIT `.itb` (`-squashfs-sysupgrade.itb` and `-initramfs-recovery.itb`) + optional `honk-*.apk` / `luci-app-honk-*.apk`
 
           ### Supported RTL9617C Devices (10 Profiles)
           | Profile | Board | Interfaces | Wireless / WFO | FXS / FTTR |

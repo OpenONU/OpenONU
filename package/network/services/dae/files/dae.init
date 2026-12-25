@@ -1,65 +1,120 @@
 #!/bin/sh /etc/rc.common
-# SPDX-License-Identifier: GPL-2.0-only
-
+# These come first: rpcd's rc list reads START and STOP only near the top of the file.
 USE_PROCD=1
 START=99
-
-extra_command "hot_reload" "Hot-reload dae configuration without dropping active flows"
+STOP=01
+#
+# OpenWrt procd init script for dae.
+#
+# UCI (/etc/config/dae):
+#
+#   config dae 'config'
+#       option enabled '0'
+#       option config_file '/etc/dae/config.dae'
+#
+# enabled decides whether the service starts at boot (1) or not (0). The
+# package ships no such option; its uci-defaults script sets it, to 0 on a fresh
+# install and on the first boot of a new image, and keeps the user's value
+# across upgrades and a sysupgrade that keeps the settings. The rc.d link stays
+# enabled, so boot runs at every boot and checks the option. Start, stop and
+# restart always work.
+#
+# dae runs as root because its eBPF datapath attaches to the LAN/WAN
+# interfaces and creates the daens network namespace.
 
 CONF="dae"
 PROG="/usr/bin/dae"
-LOG_DIR="/var/log/dae"
+
+# Whether option enabled asks for a start at boot
+start_at_boot() {
+	case "$(uci -q get "$CONF.config.enabled")" in
+	1|on|true|yes|enabled) return 0 ;;
+	esac
+	return 1
+}
+
+boot() {
+	start_at_boot || return 0
+	start "$@"
+}
 
 start_service() {
 	config_load "$CONF"
 
-	local enabled
-	config_get_bool enabled "config" "enabled" "0"
-	[ "$enabled" -eq "1" ] || return 0
+	# The package scripts of apk start every init script their package ships,
+	# after an install and after an upgrade; only an enabled service starts then.
+	# They export pkgname, a start by hand does not.
+	if [ "$pkgname" = "$CONF" ]; then
+		start_at_boot || return 1
+	fi
+
+	# honk creates the same dae0 link pair and daens namespace and hooks the
+	# same interfaces, so the two never run at the same time. LuCI stops honk
+	# before it starts dae; started any other way while honk runs, dae
+	# refuses. A honk that is stopping can still hold the link pair for a
+	# moment; procd restarts dae shortly after.
+	if ubus call service list '{"name":"honk"}' 2>/dev/null |
+		jsonfilter -q -e '@.honk.instances[*].running' | grep -q true; then
+		logger -t dae "honk is running; dae and honk cannot run at the same time, stop honk first"
+		return 1
+	fi
 
 	local config_file
 	config_get config_file "config" "config_file" "/etc/dae/config.dae"
-	[ -r "$config_file" ] || {
-		logger -t dae "Config file $config_file missing; copy /etc/dae/config.dae.example and chmod 0600"
+
+	if [ ! -r "$config_file" ]; then
+		logger -t dae "configuration file '$config_file' is missing or unreadable"
 		return 1
-	}
+	fi
 
-	# dae enforces mode 0600 on its configuration file containing credentials/subscriptions.
-	chmod 0600 "$config_file" 2>/dev/null || true
+	# apk does not stop at the failed check of vmlinux-btf-builtin, so a kernel
+	# without BTF can still get here
+	if [ ! -e /sys/kernel/btf/vmlinux ] && [ ! -e "/usr/lib/debug/boot/vmlinux-$(uname -r)" ]; then
+		logger -t dae "the kernel has no BTF: add the kmods repository, then run 'apk update && apk upgrade vmlinux-btf-builtin'"
+		return 1
+	fi
 
-	"$PROG" validate -c "$config_file" || return 1
-
-	local log_maxbackups log_maxsize
-	config_get log_maxbackups "config" "log_maxbackups" "1"
-	config_get log_maxsize "config" "log_maxsize" "1"
-
-	mkdir -p "$LOG_DIR"
+	# `validate` runs the same rule pipeline as `run` (alias resolution,
+	# geosite/geoip expansion, rule lowering) without touching the eBPF
+	# datapath, so a broken configuration fails before the running instance
+	# is replaced. Geo assets are resolved locally, never downloaded.
+	if ! "$PROG" validate -c "$config_file"; then
+		logger -t dae "configuration '$config_file' failed validation"
+		return 1
+	fi
 
 	procd_open_instance "$CONF"
-	procd_set_param command "$PROG" run
-	procd_append_param command --config "$config_file"
-	procd_append_param command --disable-timestamp
-	procd_append_param command --logfile "$LOG_DIR/dae.log"
-	procd_append_param command --logfile-maxbackups "$log_maxbackups"
-	procd_append_param command --logfile-maxsize "$log_maxsize"
-
-	procd_set_param file "$config_file"
-	procd_set_param limits core="unlimited"
-	procd_set_param limits nofile="1000000 1000000"
-	procd_set_param pidfile /var/run/dae.pid
+	procd_set_param command "$PROG" run --config "$config_file"
+	# dae budgets its flow tables from RLIMIT_NOFILE, so keep the hard limit high
+	procd_set_param limits core="unlimited" nofile="1000000 1000000"
 	procd_set_param respawn
+	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
 }
 
-stop_service() {
-	rm -rf "$LOG_DIR"
+reload_service() {
+	# Also the reload trigger of /etc/config/dae. A stopped service stays
+	# stopped. An instance that runs with the configured file only rereads it.
+	# Otherwise it goes through start, which procd turns into a restart (another
+	# configuration file) or a stop when start_service adds no instance (the
+	# file is missing or fails validation). Unlike stop, that keeps the service
+	# and its triggers registered, so starting it again works.
+	config_load "$CONF"
+
+	local config_file
+	config_get config_file "config" "config_file" "/etc/dae/config.dae"
+	procd_running "$CONF" "$CONF" || return 0
+	if ubus call service list "{\"name\":\"$CONF\"}" 2>/dev/null |
+		jsonfilter -q -e "@.$CONF.instances.$CONF.command[*]" | grep -qxF -- "$config_file"; then
+		# dae reloads on SIGUSR1 (what `dae reload` sends) and keeps established
+		# connections; it ignores SIGHUP.
+		procd_send_signal "$CONF" "$CONF" USR1
+	else
+		start
+	fi
 }
 
 service_triggers() {
 	procd_add_reload_trigger "$CONF"
-}
-
-hot_reload() {
-	/etc/init.d/dae running && [ -r /var/run/dae.pid ] && "$PROG" reload "$(cat /var/run/dae.pid)"
 }

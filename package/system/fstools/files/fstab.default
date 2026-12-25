@@ -1,2 +1,8 @@
 [ ! -f /etc/config/fstab ] && ( block detect > /etc/config/fstab )
+if [ -f /etc/config/fstab ]; then
+	uci -q set fstab.@global[0].anon_mount='1'
+	uci -q set fstab.@global[0].auto_mount='1'
+	uci -q set fstab.@global[0].auto_swap='1'
+	uci -q commit fstab
+fi
 exit 0

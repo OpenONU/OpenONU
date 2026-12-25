@@ -1,7 +1,7 @@
 From: an7581 <an7581@hotmail.com>
 Subject: [PATCH] firewall4: skip TPROXY-marked flows and TUN devices in flowtables
 
-Keep Xray TPROXY (mark 0x1 ingress / 0xff outbound so_mark) and virtual
+Keep native TPROXY (mark 0x1 ingress / 0xff outbound so_mark) and virtual
 TUN interfaces out of Airoha PPE hardware flowtables so transparent
 proxying coexists cleanly with hardware NAT/bridge offloading.
 
