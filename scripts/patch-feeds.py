@@ -449,10 +449,21 @@ def main() -> int:
             marker="$(CARGO_PKG_CONFIG_VARS)",
             old=(
                 "\t@test -x \"$(RTL9617C_CARGO)\" || { \\\n"
-                "\t\techo \"ERROR: Rust cargo not found (checked staging_dir, ~/.cargo/bin, PATH); install rustup + $(RTL9617C_RUST_TARGET) or pass RTL9617C_CARGO=...\" >&2; \\\n"
+                "\t\techo \"ERROR: Rust cargo not found (checked staging_dir, ~/.cargo/bin, PATH); install rustup + $(RTL9617C_RUST_TARGET) or pass RTL9617C_CARGO=... / RTL9617C_USE_HOST_RUST=1\" >&2; \\\n"
                 "\t\texit 1; \\\n"
                 "\t}\n"
-                "\tcd $(PKG_BUILD_DIR)/omci && RUSTC=\"$(dir $(RTL9617C_CARGO))rustc\" \\\n"
+                "\t@if [ ! -d \"$$(\"$(dir $(RTL9617C_CARGO))rustc\" --print sysroot 2>/dev/null)/lib/rustlib/$(RTL9617C_RUST_TARGET)\" ]; then \\\n"
+                "\t\tif [ -x \"$(RTL9617C_RUSTUP)\" ]; then \\\n"
+                "\t\t\techo \"rtl9617c-pon-control: installing Rust target $(RTL9617C_RUST_TARGET) via rustup...\" >&2; \\\n"
+                "\t\t\t\"$(RTL9617C_RUSTUP)\" target add \"$(RTL9617C_RUST_TARGET)\" || exit 1; \\\n"
+                "\t\telse \\\n"
+                "\t\t\techo \"ERROR: Rust stdlib for $(RTL9617C_RUST_TARGET) not found and rustup unavailable; install target or pass RTL9617C_USE_HOST_RUST=1\" >&2; \\\n"
+                "\t\t\texit 1; \\\n"
+                "\t\tfi; \\\n"
+                "\tfi\n"
+                "\tmkdir -p \"$(RTL9617C_CARGO_HOME)\"\n"
+                "\tcd $(PKG_BUILD_DIR)/omci && CARGO_HOME=\"$(RTL9617C_CARGO_HOME)\" \\\n"
+                "\t\tRUSTC=\"$(dir $(RTL9617C_CARGO))rustc\" \\\n"
                 "\t\tRUSTFLAGS=\"-C target-cpu=$(RTL9617C_RUST_CPU)\" $(RTL9617C_CARGO) build --release --locked \\\n"
                 "\t\t--target $(RTL9617C_RUST_TARGET)\n"
             ),
@@ -465,18 +476,8 @@ def main() -> int:
             strict=args.strict,
         )
 
-        # 7e. luci-app-rtl9617c-iptv-v2: rtp2httpd and msd_lite exist in ImmortalWrt
-        #     packages feed but not official OpenWrt packages; iptv-v2 already ships
-        #     its built-in rtl9617c-iptv-msd (default backend) + udpxy + omcproxy and
-        #     probes /usr/bin/{rtp2httpd,msd_lite} dynamically at runtime.
-        patch_file(
-            rtl_feed / "luci-app-rtl9617c-iptv-v2/Makefile",
-            marker="+rtl9617c-iptv-m2u-joiner +rtl9617c-iptv-msd +udpxy",
-            old="    +rtl9617c-iptv-m2u-joiner +rtl9617c-iptv-msd +rtp2httpd +msd_lite +udpxy \\\n",
-            new="    +rtl9617c-iptv-m2u-joiner +rtl9617c-iptv-msd +udpxy \\\n",
-            desc="luci-app-rtl9617c-iptv-v2 drop ImmortalWrt-only rtp2httpd/msd_lite DEPENDS",
-            strict=args.strict,
-        )
+        # 7e. luci-app-rtl9617c-iptv-v2: upstream rtl9617c-packages (>= 58855958) now
+        #     bundles net/rtp2httpd and net/msd_lite natively and gates them via Kconfig.
 
     # 7f. rtl9617c_toys: restore missing BuildPackage signature on luci-app-rtl9617c-client-stats
     toys_cs_mk = root / "feeds/rtl9617c_toys/luci-app-rtl9617c-client-stats/Makefile"
