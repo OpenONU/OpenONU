@@ -389,6 +389,14 @@ def main() -> int:
             desc="rtl9617c-dpi use aes_prepareenckey for QUIC payload on Linux 7.4",
             strict=args.strict,
         )
+        patch_file(
+            rtl_feed / "luci-app-rtl9617c-qos-v2/kmod/dpi_proc.c",
+            marker="#include <linux/hex.h>",
+            old="#include <linux/kernel.h>\n",
+            new="#include <linux/kernel.h>\n#include <linux/hex.h>\n",
+            desc="rtl9617c-dpi include <linux/hex.h> for mac_pton on Linux 7.4",
+            strict=args.strict,
+        )
 
         # 7c. openwrt-fttr: use OpenWrt native include/rust-package.mk so it works with
         #     CONFIG_RUST_TOOLCHAIN_PREBUILT=y (feeds/packages rust-values.mk sets @!USE_RUST_TOOLCHAIN)
