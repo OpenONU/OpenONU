@@ -15,8 +15,10 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -53,6 +55,7 @@ struct pon_optical_telemetry {
 	char a2_status[16];
 	char a2_page[16];
 	char apd_lut_head[32];
+	bool calibrated;
 	bool valid_ddm;
 	double temp_c;
 	double vcc_v;
@@ -170,7 +173,6 @@ static void load_sysfs_extra(const char *netdev, struct pon_sysfs_extra *ex)
 	FILE *fp;
 
 	memset(ex, 0, sizeof(*ex));
-	snprintf(ex->init_stage, sizeof(ex->init_stage), "ready");
 	snprintf(ex->serdes_sequence, sizeof(ex->serdes_sequence), "native");
 
 	snprintf(path, sizeof(path), "/sys/class/net/%s/device/pon_status", netdev);
@@ -211,6 +213,53 @@ static void load_sysfs_extra(const char *netdev, struct pon_sysfs_extra *ex)
 			ex->regid_set = strcmp(eq, "1") == 0;
 	}
 	fclose(fp);
+}
+
+static const char *resolve_init_stage(bool have_drv,
+				      const struct zte_pon_info *info,
+				      const struct pon_sysfs_extra *ex)
+{
+	if (ex && ex->init_stage[0])
+		return ex->init_stage;
+	if (!have_drv)
+		return "unloaded";
+	return (info && info->initialized) ? "ready" : "disabled";
+}
+
+static bool pon_driver_is_active(bool have_drv,
+				 const struct zte_pon_info *info,
+				 const char *init_stage)
+{
+	return have_drv && info && info->initialized &&
+	       (!init_stage || strcmp(init_stage, "disabled") != 0);
+}
+
+static void append_diag_json(struct zte_strbuf *sb,
+			     const struct zte_uci_cfg *ucfg,
+			     const struct zte_pon_info *info, bool have_drv)
+{
+	/* PON optical master switch, same rule as zte-pond.init */
+	sb_appendf(sb, ",\"master_switch\":{\"enabled\":%s,\"set\":%s,\"raw\":",
+		   ucfg->enabled ? "true" : "false",
+		   ucfg->enabled_set ? "true" : "false");
+	sb_put_json_str(sb, ucfg->enabled_raw);
+	sb_puts(sb, "}");
+
+	/* Which SN goes where; raw values on purpose (no masking) */
+	sb_puts(sb, ",\"sn_info\":{\"source\":");
+	sb_put_json_str(sb, ucfg->sn_source);
+	sb_puts(sb, ",\"configured\":");
+	sb_put_json_str(sb, ucfg->sn);
+	sb_appendf(sb, ",\"invalid\":%s,\"rejected\":",
+		   ucfg->sn_rejected[0] ? "true" : "false");
+	sb_put_json_str(sb, ucfg->sn_rejected);
+	sb_puts(sb, ",\"rejected_from\":");
+	sb_put_json_str(sb, ucfg->sn_rejected_from);
+	sb_puts(sb, ",\"omci\":");
+	sb_put_json_str(sb, ucfg->sn_omci);
+	sb_puts(sb, ",\"driver\":");
+	sb_put_json_str(sb, have_drv ? info->sn : "");
+	sb_puts(sb, "}");
 }
 
 #ifdef __linux__
@@ -257,6 +306,7 @@ static double mw_to_dbm(double mw)
 #endif
 
 static void read_optical_telemetry(int bus_override, int mode_hint,
+				   bool pon_active, bool allow_raw,
 				   double tx_offset_db,
 				   double rx_offset_db,
 				   struct pon_optical_telemetry *opt)
@@ -340,11 +390,21 @@ static void read_optical_telemetry(int bus_override, int mode_hint,
 	      zte_find_active_pon_i2c_bus(mode_hint);
 	if (bus < 0)
 		return;
+	/* On ZX279511 boards (e.g. CMDC DCMG150) where GPON calibration and
+	 * live A2 DDM sit on the primary I2C bus rather than the aux bus,
+	 * prefer the calibrated bus unless the caller explicitly passed -b. */
+	if (bus_override < 0 && opt->calib_bus >= 0 && opt->calib_bus != bus &&
+	    strstr(opt->calib_chip, "ZX279511"))
+		bus = opt->calib_bus;
 	snprintf(opt->i2c_bus, sizeof(opt->i2c_bus), "%d", bus);
+	opt->calibrated = zte_bosa_calib_status_ok(opt->calib_status) &&
+			  (opt->calib_bus < 0 || opt->calib_bus == bus);
 	if (bus == opt->calib_bus)
 		snprintf(opt->chip, sizeof(opt->chip), "%s", opt->calib_chip);
-	if (opt->calib_busy)
+	if (opt->calib_busy) {
+		snprintf(opt->a2_status, sizeof(opt->a2_status), "busy");
 		return;
+	}
 
 #ifdef __linux__
 	{
@@ -362,7 +422,16 @@ static void read_optical_telemetry(int bus_override, int mode_hint,
 		if (i2c_reg_read(fd, 0x51U, 0x7fU, &page, 1U) == 0)
 			snprintf(opt->a2_page, sizeof(opt->a2_page), "0x%02x", page);
 
-		if ((bus == zte_find_gpon_i2c_bus() ?
+		if (!allow_raw && (!pon_active || !opt->calibrated)) {
+			snprintf(opt->a2_status, sizeof(opt->a2_status), "%s",
+				 !pon_active ? "disabled" : "uncalibrated");
+			close(fd);
+			return;
+		}
+
+		/* Aux GPON BOSAs and ZX279511 A2 DDM do not auto-increment reliably. */
+		if (((bus == zte_find_gpon_i2c_bus() ||
+		      strstr(opt->chip, "ZX279511")) ?
 		     i2c_reg_read_bytewise(fd, 0x51U, 0x60U, a2, 10U) :
 		     i2c_reg_read(fd, 0x51U, 0x60U, a2, 10U)) == 0) {
 			for (i = 0; i < 10; i++) {
@@ -383,7 +452,8 @@ static void read_optical_telemetry(int bus_override, int mode_hint,
 				double tx_mw = (double)tx_raw * 0.0001;
 				double rx_mw = (double)rx_raw * 0.0001;
 
-				snprintf(opt->a2_status, sizeof(opt->a2_status), "raw");
+				snprintf(opt->a2_status, sizeof(opt->a2_status), "%s",
+					 (allow_raw && !opt->calibrated) ? "raw-uncal" : "raw");
 				opt->valid_ddm = true;
 				opt->temp_c = (double)temp_raw / 256.0;
 				opt->vcc_v = (double)vcc_raw * 0.0001;
@@ -400,20 +470,89 @@ static void read_optical_telemetry(int bus_override, int mode_hint,
 		}
 		close(fd);
 	}
+#else
+	(void)pon_active;
+	(void)allow_raw;
 #endif
+}
+
+static bool json_container_is_complete(const char *s, size_t len)
+{
+	char stack[64];
+	size_t i = 0;
+	int depth = 0;
+	bool in_str = false;
+	bool esc = false;
+
+	if (!s || len < 2U)
+		return false;
+
+	while (i < len && isspace((unsigned char)s[i]))
+		i++;
+	if (i >= len || (s[i] != '{' && s[i] != '['))
+		return false;
+
+	for (; i < len; i++) {
+		char c = s[i];
+
+		if (in_str) {
+			if (esc) {
+				esc = false;
+			} else if (c == '\\') {
+				esc = true;
+			} else if (c == '"') {
+				in_str = false;
+			}
+			continue;
+		}
+
+		if (c == '"') {
+			in_str = true;
+		} else if (c == '{' || c == '[') {
+			if (depth >= (int)sizeof(stack))
+				return false;
+			stack[depth++] = (c == '{') ? '}' : ']';
+		} else if (c == '}' || c == ']') {
+			if (depth <= 0 || stack[depth - 1] != c)
+				return false;
+			depth--;
+			if (depth == 0) {
+				for (i++; i < len; i++) {
+					if (!isspace((unsigned char)s[i]))
+						return false;
+				}
+				return true;
+			}
+		}
+	}
+
+	return false;
 }
 
 static bool query_pond_ipc(const char *sock_path, const char *cmd,
 			   struct zte_strbuf *out)
 {
 	struct sockaddr_un sun;
+	struct timeval tv;
 	char buf[2048];
+	size_t cmd_len, off = 0;
 	int fd;
 	ssize_t n;
+	bool read_err = false;
+
+	if (out->buf) {
+		out->len = 0;
+		out->buf[0] = '\0';
+	}
 
 	fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0)
 		return false;
+
+	tv.tv_sec = 2;
+	tv.tv_usec = 0;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
 	memset(&sun, 0, sizeof(sun));
 	sun.sun_family = AF_UNIX;
@@ -423,20 +562,59 @@ static bool query_pond_ipc(const char *sock_path, const char *cmd,
 		close(fd);
 		return false;
 	}
-	if (write(fd, cmd, strlen(cmd)) < 0) {
-		close(fd);
-		return false;
+
+	cmd_len = strlen(cmd);
+	while (off < cmd_len) {
+		n = write(fd, cmd + off, cmd_len - off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return false;
+		}
+		if (n == 0) {
+			close(fd);
+			return false;
+		}
+		off += (size_t)n;
 	}
-	while ((n = read(fd, buf, sizeof(buf) - 1U)) > 0) {
-		buf[n] = '\0';
-		sb_puts(out, buf);
+
+	for (;;) {
+		n = read(fd, buf, sizeof(buf) - 1U);
+		if (n > 0) {
+			buf[n] = '\0';
+			sb_puts(out, buf);
+			continue;
+		}
+		if (n == 0)
+			break;
+		if (errno == EINTR)
+			continue;
+		read_err = true;
+		break;
 	}
 	close(fd);
+
+	if (read_err) {
+		if (out->buf) {
+			out->len = 0;
+			out->buf[0] = '\0';
+		}
+		return false;
+	}
+
 	while (out->len > 0 &&
 	       (out->buf[out->len - 1] == '\n' || out->buf[out->len - 1] == '\r')) {
 		out->buf[--out->len] = '\0';
 	}
-	return out->len > 0 && (out->buf[0] == '{' || out->buf[0] == '[');
+	if (!json_container_is_complete(out->buf, out->len)) {
+		if (out->buf) {
+			out->len = 0;
+			out->buf[0] = '\0';
+		}
+		return false;
+	}
+	return true;
 }
 
 static void append_netdev_json(struct zte_strbuf *sb,
@@ -798,7 +976,10 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	}
 
 	load_sysfs_extra(ucfg.netdev, &ex);
-	read_optical_telemetry(ucfg.i2c_bus, (int)info.pon_mode, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
+	const char *init_stage = resolve_init_stage(have_drv, &info, &ex);
+	bool pon_active = pon_driver_is_active(have_drv, &info, init_stage);
+	read_optical_telemetry(ucfg.i2c_bus, (int)info.pon_mode, pon_active, false,
+			       ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
 	read_netdev_stat(ucfg.netdev, &pon_nd);
 	nvlan = collect_pon_vlan_stats(ucfg.netdev, vlans, 16U);
 
@@ -832,21 +1013,24 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 			zte_onu_state_str(info.onu_state, info.pon_mode) : "Driver Unloaded");
 	sb_appendf(&sb, ",\"onu_state_num\":%u", (unsigned int)info.onu_state);
 	sb_puts(&sb, ",\"initialized\":");
-	sb_put_json_str(&sb, info.initialized ? "1" : "0");
+	sb_put_json_str(&sb, pon_active ? "1" : "0");
 	sb_puts(&sb, ",\"init_stage\":");
-	sb_put_json_str(&sb, ex.init_stage);
+	sb_put_json_str(&sb, init_stage);
 	sb_puts(&sb, ",\"tx_enabled\":");
 	sb_put_json_str(&sb, info.tx_enabled ? "1" : "0");
 	sb_puts(&sb, ",\"rx_los\":");
-	sb_put_json_str(&sb, (!have_drv || info.rx_los) ? "1" : "0");
+	sb_put_json_str(&sb, (!have_drv || !pon_active || info.rx_los) ? "1" : "0");
 	sb_puts(&sb, ",\"bosa_opsd\":");
-	sb_put_json_str(&sb, info.bosa_opsd ? "1" : "0");
+	if (!have_drv || info.bosa_opsd == 0xffU)
+		sb_put_json_str(&sb, "");
+	else
+		sb_put_json_str(&sb, info.bosa_opsd ? "1" : "0");
 	sb_puts(&sb, ",\"pll_locked\":");
-	sb_put_json_str(&sb, info.pll_locked ? "1" : "0");
+	sb_put_json_str(&sb, (pon_active && info.pll_locked) ? "1" : "0");
 	sb_puts(&sb, ",\"cdr_locked\":");
-	sb_put_json_str(&sb, info.cdr_locked ? "1" : "0");
+	sb_put_json_str(&sb, (pon_active && info.cdr_locked) ? "1" : "0");
 	sb_puts(&sb, ",\"ds_synced\":");
-	sb_put_json_str(&sb, info.ds_synced ? "1" : "0");
+	sb_put_json_str(&sb, (pon_active && info.ds_synced) ? "1" : "0");
 	sb_puts(&sb, ",\"keys_derived\":");
 	sb_put_json_str(&sb, info.keys_derived ? "1" : "0");
 	sb_puts(&sb, ",\"omci_mic_verified\":");
@@ -1011,6 +1195,9 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	sb_put_json_str(&sb, opt.a2_page);
 	sb_puts(&sb, ",\"apd_lut_head\":");
 	sb_put_json_str(&sb, opt.apd_lut_head);
+	sb_appendf(&sb, ",\"calibrated\":%s,\"ddm_valid\":%s",
+		   opt.calibrated ? "true" : "false",
+		   opt.valid_ddm ? "true" : "false");
 	sb_appendf(&sb, ",\"ddm_tx_offset\":%.2f,\"ddm_rx_offset\":%.2f",
 		   opt.ddm_tx_offset_db, opt.ddm_rx_offset_db);
 	if (opt.valid_ddm) {
@@ -1043,6 +1230,8 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 		   info.service_ready ? 1U : 0U,
 		   (unsigned int)info.omci_tx_mode,
 		   (unsigned int)info.omci_ik_mode);
+
+	append_diag_json(&sb, &ucfg, &info, have_drv);
 
 	sb_puts(&sb, ",\"pond\":");
 	sb_puts(&sb, have_pond ? pond_sb.buf : "null");
@@ -1098,7 +1287,10 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 	close(fd);
 
 	load_sysfs_extra(ucfg.netdev, &ex);
-	read_optical_telemetry(ucfg.i2c_bus, (int)info.pon_mode, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
+	const char *init_stage = resolve_init_stage(true, &info, &ex);
+	bool pon_active = pon_driver_is_active(true, &info, init_stage);
+	read_optical_telemetry(ucfg.i2c_bus, (int)info.pon_mode, pon_active, false,
+			       ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
 	read_netdev_stat(ucfg.netdev, &pon_nd);
 	nvlan = collect_pon_vlan_stats(ucfg.netdev, vlans, 16U);
 
@@ -1108,15 +1300,24 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 	       fac.model[0] ? fac.model : ucfg.equipment_id,
 	       fac.hw_ver[0] ? fac.hw_ver : ucfg.hw_ver,
 	       fac.sn[0] ? fac.sn : "-");
-	printf("PON Mode / State   : %s -> %s (init=%u, tx_laser=%u)\n",
+	printf("PON Mode / State   : %s -> %s (init=%u, stage=%s, tx_laser=%u)\n",
 	       zte_mode_to_str(info.pon_mode),
 	       zte_onu_state_str(info.onu_state, info.pon_mode),
-	       (unsigned int)info.initialized,
+	       pon_active ? 1U : 0U,
+	       init_stage,
 	       (unsigned int)info.tx_enabled);
-	printf("Signal / SerDes    : LOS=%u OPSD=%u PLL=%u CDR=%u SYNC=%u (%s)\n",
-	       (unsigned int)info.rx_los, (unsigned int)info.bosa_opsd,
-	       (unsigned int)info.pll_locked, (unsigned int)info.cdr_locked,
-	       (unsigned int)info.ds_synced, ex.serdes_sequence);
+	if (!pon_active) {
+		printf("Signal / SerDes    : disabled (init_stage=%s, tx_laser=%u)\n",
+		       init_stage, (unsigned int)info.tx_enabled);
+	} else {
+		const char *opsd_str = info.bosa_opsd == 0xffU ? "N/A" :
+				       (info.bosa_opsd ? "1" : "0");
+
+		printf("Signal / SerDes    : LOS=%u OPSD=%s PLL=%u CDR=%u SYNC=%u (%s)\n",
+		       (unsigned int)info.rx_los, opsd_str,
+		       (unsigned int)info.pll_locked, (unsigned int)info.cdr_locked,
+		       (unsigned int)info.ds_synced, ex.serdes_sequence);
+	}
 	if (have_epon) {
 		printf("EPON LLID / Reg    : reg=%u llid_idx=%u assigned_llid=0x%04x mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
 		       (unsigned int)einfo.registered,
@@ -1184,6 +1385,19 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 		       info.loid_auth_status == 0xffU ? "unreported" :
 		       zte_auth_meaning_str((int)info.loid_auth_status));
 	}
+	printf("Master Switch      : %s (pon.main.enabled=%s)\n",
+	       ucfg.enabled ? "on" : "OFF",
+	       ucfg.enabled_set ? ucfg.enabled_raw : "<unset>");
+	printf("SN Source          : %s (configured=%s, omci=%s, driver=%s)\n",
+	       ucfg.sn_source[0] ? ucfg.sn_source : "-",
+	       ucfg.sn[0] ? ucfg.sn : "-",
+	       ucfg.sn_omci[0] ? ucfg.sn_omci : "-",
+	       info.sn[0] ? info.sn : "-");
+	if (ucfg.sn_rejected[0])
+		printf("SN WARNING         : %s SN '%s' does not parse; OMCI uses %s SN %s, driver keeps '%s'\n",
+		       ucfg.sn_rejected_from, ucfg.sn_rejected,
+		       ucfg.sn_source, ucfg.sn_omci,
+		       info.sn[0] ? info.sn : "");
 	printf("IRQ / Recoveries   : irq=%llu fifo_recov=%u o5_recov=%u deact=%u dis_sn=%u\n",
 	       (unsigned long long)ex.irq_cnt,
 	       (unsigned int)info.omci_fifo_recoveries,
@@ -1254,13 +1468,22 @@ static int send_kernel_cfg(const char *dev_path, const struct zte_pon_config *kc
 	int ret = 0;
 
 	if (fd < 0) {
+		int err = errno;
+
 		fprintf(stderr, "zte-ponctl: open %s failed: %s\n",
-			dev_path, strerror(errno));
+			dev_path, strerror(err));
+		syslog(LOG_ERR, "PON config (mode=%s sn='%.19s') not applied: open %s failed: %s",
+		       zte_mode_to_str(kcfg->pon_mode), kcfg->sn, dev_path, strerror(err));
 		return 1;
 	}
 	if (ioctl(fd, ZTE_PON_IOC_SET_CONFIG, kcfg) < 0) {
+		int err = errno;
+
 		fprintf(stderr, "zte-ponctl: ZTE_PON_IOC_SET_CONFIG failed: %s\n",
-			strerror(errno));
+			strerror(err));
+		syslog(LOG_ERR,
+		       "PON config (mode=%s sn='%.19s') rejected by the driver (%s); the driver keeps its previous settings",
+		       zte_mode_to_str(kcfg->pon_mode), kcfg->sn, strerror(err));
 		ret = 1;
 	}
 	close(fd);
@@ -1301,6 +1524,16 @@ static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 		zte_secure_zero(&fac, sizeof(fac));
 		zte_secure_zero(&ucfg, sizeof(ucfg));
 		return rc;
+	}
+
+	if (ucfg.sn_rejected[0]) {
+		fprintf(stderr,
+			"zte-ponctl: WARNING: %s SN '%s' is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex)\n",
+			ucfg.sn_rejected_from, ucfg.sn_rejected);
+		syslog(LOG_WARNING,
+		       "%s SN '%s' is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex); OMCI serial falls back to %s SN %s",
+		       ucfg.sn_rejected_from, ucfg.sn_rejected,
+		       ucfg.sn_source, ucfg.sn_omci);
 	}
 
 	if (require_sn && !zte_parse_sn_8b(ucfg.sn, ucfg.sn_bytes)) {
@@ -1351,7 +1584,392 @@ static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 	return rc;
 }
 
-static int cmd_omci_dump(const char *dev_path, bool as_json)
+static const char *epon_oam_code_name(uint8_t code)
+{
+	switch (code) {
+	case 0x00U: return "Information";
+	case 0x01U: return "EventNotification";
+	case 0x02U: return "VariableRequest";
+	case 0x03U: return "VariableResponse";
+	case 0x04U: return "LoopbackControl";
+	case 0xfeU: return "OrgSpecific";
+	default:    return "Unknown";
+	}
+}
+
+static const char *ctc_ext_opcode_name(uint8_t op)
+{
+	switch (op) {
+	case 0x01U: return "ExtVarRequest";
+	case 0x02U: return "ExtVarResponse";
+	case 0x03U: return "ExtSetRequest";
+	case 0x04U: return "ExtSetResponse";
+	case 0x05U: return "OnuAuth";
+	case 0x06U: return "SwUpgrade";
+	case 0x09U: return "Churning";
+	case 0x0aU: return "DBA";
+	case 0xffU: return "Event";
+	default:    return "Unknown";
+	}
+}
+
+static const char *ctc_leaf_name(uint8_t branch, uint16_t leaf)
+{
+	if (branch == 0x07U) {
+		switch (leaf) {
+		case 0x0025U: return "aPhyAdminState";
+		case 0x004fU: return "aAutoNegAdminState";
+		case 0x0139U: return "aFECAbility";
+		case 0x013aU: return "aFECmode";
+		default:      return "IEEEAttr";
+		}
+	}
+	if (branch == 0x09U) {
+		switch (leaf) {
+		case 0x0005U: return "acPhyAdminControl";
+		case 0x000bU: return "acAutoNegRestart";
+		case 0x000cU: return "acAutoNegAdminControl";
+		default:      return "IEEEAction";
+		}
+	}
+	if (branch == 0xc7U) {
+		switch (leaf) {
+		case 0x0001U: return "OnuSN";
+		case 0x0002U: return "FirmwareVersion";
+		case 0x0003U: return "ChipsetID";
+		case 0x0004U: return "OnuCapabilities1";
+		case 0x0005U: return "OpticalDiag";
+		case 0x0006U: return "ServiceSLA";
+		case 0x0007U: return "OnuCapabilities2";
+		case 0x0008U: return "HoldoverConfig";
+		case 0x000bU: return "ActivePONIF";
+		case 0x000cU: return "OnuCapabilities3";
+		case 0x000dU: return "PowerSavingCap";
+		case 0x000eU: return "PowerSavingCfg";
+		case 0x000fU: return "OnuProtectParams";
+		case 0x0011U: return "EthPortLinkState";
+		case 0x0012U: return "EthPortPause";
+		case 0x0013U: return "EthPortPolicing";
+		case 0x0016U: return "EthPortDSRateLimit";
+		case 0x0017U: return "PortLoopDetect";
+		case 0x0021U: return "PortVLAN";
+		case 0x0031U: return "ClassAndMarking";
+		case 0x0041U: return "MulticastVLAN";
+		case 0x0042U: return "MulticastTagOper";
+		case 0x0043U: return "MulticastSwitch";
+		case 0x0044U: return "MulticastControl";
+		case 0x0045U: return "GroupNumMax";
+		case 0x0046U: return "FastLeaveAbility";
+		case 0x0047U: return "FastLeaveAdminState";
+		default:      return "CtcAttr";
+		}
+	}
+	if (branch == 0xc9U) {
+		switch (leaf) {
+		case 0x0001U: return "ResetONU";
+		case 0x0002U: return "SleepControl";
+		case 0x0048U: return "FastLeaveAdminControl";
+		default:      return "CtcAction";
+		}
+	}
+	if (branch == 0x36U || branch == 0x37U)
+		return "ObjectContext";
+	return "Unknown";
+}
+
+struct decoded_epon_oam {
+	uint8_t dst_mac[6];
+	uint8_t src_mac[6];
+	uint16_t flags;
+	uint8_t code;
+	bool has_oui;
+	uint8_t oui[3];
+	bool is_ctc;
+	bool has_ext_opcode;
+	uint8_t ext_opcode;
+	char summary[160];
+};
+
+static bool decode_epon_oam_frame(const uint8_t *pdu, size_t len,
+				  struct decoded_epon_oam *out)
+{
+	static const uint8_t slow_mac[6] = { 0x01, 0x80, 0xc2, 0x00, 0x00, 0x02 };
+	size_t off = 18U;
+	int n;
+
+	if (!pdu || !out || len < 18U)
+		return false;
+	if (memcmp(pdu, slow_mac, 6U) != 0 ||
+	    pdu[12] != 0x88U || pdu[13] != 0x09U || pdu[14] != 0x03U)
+		return false;
+
+	memset(out, 0, sizeof(*out));
+	memcpy(out->dst_mac, &pdu[0], 6U);
+	memcpy(out->src_mac, &pdu[6], 6U);
+	out->flags = (uint16_t)(((uint16_t)pdu[15] << 8) | pdu[16]);
+	out->code = pdu[17];
+
+	if (out->code == 0xfeU && len >= 21U) {
+		out->has_oui = true;
+		memcpy(out->oui, &pdu[18], 3U);
+		out->is_ctc = (pdu[18] == 0x11U && pdu[19] == 0x11U &&
+			       pdu[20] == 0x11U);
+		if (out->is_ctc && len >= 22U) {
+			out->has_ext_opcode = true;
+			out->ext_opcode = pdu[21];
+			n = snprintf(out->summary, sizeof(out->summary),
+				     "CTC %s(0x%02x)",
+				     ctc_ext_opcode_name(out->ext_opcode),
+				     (unsigned int)out->ext_opcode);
+			if (n < 0)
+				n = 0;
+			else if ((size_t)n >= sizeof(out->summary))
+				n = (int)(sizeof(out->summary) - 1U);
+			if ((out->ext_opcode == 0x01U || out->ext_opcode == 0x02U ||
+			     out->ext_opcode == 0x03U || out->ext_opcode == 0x04U) &&
+			    len >= 25U && (size_t)n < sizeof(out->summary)) {
+				size_t p = 22U;
+				unsigned int shown = 0;
+
+				while (p + 3U <= len && shown < 3U &&
+				       (size_t)n + 24U < sizeof(out->summary)) {
+					uint8_t br = pdu[p];
+					uint16_t lf;
+					size_t rem;
+					int w;
+
+					if (br == 0x00U)
+						break;
+					lf = (uint16_t)(((uint16_t)pdu[p + 1U] << 8) |
+							pdu[p + 2U]);
+					if (br == 0x36U || br == 0x37U) {
+						if (p + 4U <= len && pdu[p + 3U] < 0x80U &&
+						    p + 4U + pdu[p + 3U] <= len) {
+							p += 4U + pdu[p + 3U];
+							continue;
+						}
+						break;
+					}
+					rem = sizeof(out->summary) - (size_t)n;
+					w = snprintf(out->summary + n, rem,
+						     " 0x%02x/0x%04x(%s)",
+						     (unsigned int)br,
+						     (unsigned int)lf,
+						     ctc_leaf_name(br, lf));
+					if (w > 0) {
+						if ((size_t)w >= rem)
+							n = (int)(sizeof(out->summary) - 1U);
+						else
+							n += w;
+					}
+					shown++;
+					if (out->ext_opcode == 0x01U) {
+						p += 3U;
+					} else {
+						if (p + 4U > len)
+							break;
+						if (pdu[p + 3U] >= 0x80U)
+							p += 4U;
+						else if (p + 4U + pdu[p + 3U] <= len)
+							p += 4U + pdu[p + 3U];
+						else
+							break;
+					}
+				}
+			} else if (out->ext_opcode == 0x05U && len >= 23U &&
+				   (size_t)n + 16U < sizeof(out->summary)) {
+				const char *sub = "Unknown";
+
+				switch (pdu[22]) {
+				case 0x01U: sub = "Request"; break;
+				case 0x02U: sub = "Response"; break;
+				case 0x03U: sub = "Success"; break;
+				case 0x04U: sub = "Failure"; break;
+				default: break;
+				}
+				snprintf(out->summary + n,
+					 sizeof(out->summary) - (size_t)n,
+					 " %s(0x%02x)", sub,
+					 (unsigned int)pdu[22]);
+			} else if (out->ext_opcode == 0x09U && len >= 24U &&
+				   (size_t)n + 24U < sizeof(out->summary)) {
+				const char *sub = (pdu[22] == 0x00U) ? "KeyReq" :
+						  (pdu[22] == 0x01U) ? "NewKey" : "Other";
+				snprintf(out->summary + n,
+					 sizeof(out->summary) - (size_t)n,
+					 " %s idx=%u", sub,
+					 (unsigned int)pdu[23]);
+			}
+		} else {
+			snprintf(out->summary, sizeof(out->summary),
+				 "OrgSpecific OUI=%02x:%02x:%02x",
+				 out->oui[0], out->oui[1], out->oui[2]);
+		}
+	} else if (out->code == 0x00U) {
+		bool has_loc = false, has_rem = false, has_ctc_tlv = false;
+		uint8_t ctc_ver = 0;
+
+		while (off + 2U <= len) {
+			uint8_t t = pdu[off];
+			uint8_t l = pdu[off + 1U];
+
+			if (t == 0x00U || l < 2U)
+				break;
+			if (t == 0xfeU && l >= 7U && off + 7U <= len &&
+			    pdu[off + 2U] == 0x11U &&
+			    pdu[off + 3U] == 0x11U &&
+			    pdu[off + 4U] == 0x11U) {
+				has_ctc_tlv = true;
+				ctc_ver = pdu[off + 6U];
+			}
+			if (off + l > len)
+				break;
+			if (t == 0x01U)
+				has_loc = true;
+			else if (t == 0x02U)
+				has_rem = true;
+			off += l;
+		}
+		if (has_ctc_tlv)
+			snprintf(out->summary, sizeof(out->summary),
+				 "Info%s%s CTC-ExtTLV(ver=0x%02x)",
+				 has_loc ? " Local" : "",
+				 has_rem ? " Remote" : "",
+				 (unsigned int)ctc_ver);
+		else
+			snprintf(out->summary, sizeof(out->summary),
+				 "Info%s%s",
+				 has_loc ? " Local" : "",
+				 has_rem ? " Remote" : "");
+	} else {
+		snprintf(out->summary, sizeof(out->summary), "%s(0x%02x)",
+			 epon_oam_code_name(out->code),
+			 (unsigned int)out->code);
+	}
+	return true;
+}
+
+static void append_epon_oam_json(struct zte_strbuf *sb,
+				 const struct decoded_epon_oam *oam)
+{
+	char dmac[20], smac[20];
+
+	snprintf(dmac, sizeof(dmac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 oam->dst_mac[0], oam->dst_mac[1], oam->dst_mac[2],
+		 oam->dst_mac[3], oam->dst_mac[4], oam->dst_mac[5]);
+	snprintf(smac, sizeof(smac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 oam->src_mac[0], oam->src_mac[1], oam->src_mac[2],
+		 oam->src_mac[3], oam->src_mac[4], oam->src_mac[5]);
+	sb_appendf(sb,
+		   ",\"protocol\":\"epon_oam\",\"ethertype\":\"0x8809\","
+		   "\"dst_mac\":\"%s\",\"src_mac\":\"%s\",\"subtype\":3,"
+		   "\"flags\":\"0x%04x\",\"flags_num\":%u,"
+		   "\"oam_code\":\"0x%02x\",\"oam_code_num\":%u,"
+		   "\"oam_code_name\":",
+		   dmac, smac,
+		   (unsigned int)oam->flags, (unsigned int)oam->flags,
+		   (unsigned int)oam->code, (unsigned int)oam->code);
+	sb_put_json_str(sb, epon_oam_code_name(oam->code));
+	if (oam->has_oui) {
+		sb_appendf(sb, ",\"oui\":\"%02x:%02x:%02x\",\"vendor\":\"%s\"",
+			   oam->oui[0], oam->oui[1], oam->oui[2],
+			   oam->is_ctc ? "CTC" : "unknown");
+	}
+	if (oam->has_ext_opcode) {
+		sb_appendf(sb, ",\"ext_opcode\":\"0x%02x\",\"ext_opcode_num\":%u,"
+			   "\"ext_opcode_name\":",
+			   (unsigned int)oam->ext_opcode,
+			   (unsigned int)oam->ext_opcode);
+		sb_put_json_str(sb, ctc_ext_opcode_name(oam->ext_opcode));
+	}
+	sb_puts(sb, ",\"summary\":");
+	sb_put_json_str(sb, oam->summary);
+}
+
+/* Mask bit of the LOID password in the MEs that have one, else 0 */
+static uint16_t omci_loid_pw_bit(uint16_t class_id)
+{
+	switch (class_id) {
+	case 256U:	return 0x0020U;	/* ONU-G attribute 11 */
+	case 65529U:
+	case 65530U:	return 0x2000U;	/* CTC, attribute 3 */
+	default:	return 0U;
+	}
+}
+
+static uint16_t pdu_be16(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] << 8 | p[1]);
+}
+
+/*
+ * Where the attribute values start in a captured frame that carries the LOID
+ * password, len for any other frame. Everything from there on has to go, the
+ * MIC too: with the rest of the frame known, a short password can be found
+ * from it.
+ */
+static size_t pdu_secret_off(const uint8_t *p, size_t len)
+{
+	size_t mask_at, val_at;
+	bool ak, ext;
+
+	/* CTC OAM authentication response: LOID, then the password */
+	if (len > 50U && p[0] == 0x01U && p[1] == 0x80U && p[2] == 0xc2U &&
+	    p[12] == 0x88U && p[13] == 0x09U && p[17] == 0xfeU &&
+	    p[21] == 0x05U && p[22] == 0x02U && p[25] == 0x01U)
+		return 50U;
+	if (len < 14U)
+		return len;
+
+	ak = (p[2] & 0x20U) != 0U;
+	ext = p[3] == 0x0bU;
+	switch (p[2] & 0x1fU) {
+	case 14U:	/* MIB upload next: the ME is in the contents */
+		if (!ak)
+			return len;
+		if (!ext)
+			return pdu_be16(&p[12]) & omci_loid_pw_bit(pdu_be16(&p[8])) ?
+			       14U : len;
+		for (size_t o = 10U; o + 8U < len; o += 8U + pdu_be16(&p[o]))
+			if (pdu_be16(&p[o + 6U]) & omci_loid_pw_bit(pdu_be16(&p[o + 2U])))
+				return o + 8U;
+		return len;
+	case 9U:	/* Get response */
+		if (!ak)
+			return len;
+		mask_at = ext ? 11U : 9U;
+		val_at = ext ? 17U : 11U;
+		break;
+	case 8U:	/* Set request */
+	case 17U:	/* attribute value change */
+		if (ak)
+			return len;
+		mask_at = ext ? 10U : 8U;
+		val_at = mask_at + 2U;
+		break;
+	default:
+		return len;
+	}
+	return val_at < len && (pdu_be16(&p[mask_at]) & omci_loid_pw_bit(pdu_be16(&p[4]))) ?
+	       val_at : len;
+}
+
+#define PDU_REDACTED	"***REDACTED***"
+
+/* The first max bytes in hex; out has 2 * max + sizeof(PDU_REDACTED) bytes */
+static void pdu_hex(const struct zte_pon_omci_cap_entry *e, size_t max,
+		    bool redact, char *out)
+{
+	size_t len = e->len < sizeof(e->pdu) ? e->len : sizeof(e->pdu);
+	size_t n = len < max ? len : max;
+	size_t off = redact ? pdu_secret_off(e->pdu, len) : n;
+
+	zte_bytes_to_hex(e->pdu, off < n ? off : n, out, false);
+	if (off < n)
+		memcpy(&out[2U * off], PDU_REDACTED, sizeof(PDU_REDACTED));
+}
+
+static int cmd_omci_dump(const char *dev_path, bool as_json, bool redact)
 {
 	struct zte_pon_omci_cap cap;
 	struct zte_strbuf sb;
@@ -1381,37 +1999,46 @@ static int cmd_omci_dump(const char *dev_path, bool as_json)
 		for (i = 0; i < cap.count && i < ZTE_PON_OMCI_CAP_RING_SIZE; i++) {
 			const struct zte_pon_omci_cap_entry *e = &cap.entries[i];
 			size_t hex_len = e->len < 64U ? e->len : 64U;
-			char hex[132];
-			uint16_t tci = 0, cid = 0, eid = 0;
-			uint8_t mt = 0, act = 0, dev_id = 0;
+			char hex[2U * 64U + sizeof(PDU_REDACTED)];
+			struct decoded_epon_oam oam;
 
-			if (hex_len >= 8U) {
-				tci = (uint16_t)(((uint16_t)e->pdu[0] << 8) | e->pdu[1]);
-				mt = e->pdu[2];
-				act = mt & 0x1fU;
-				dev_id = e->pdu[3];
-				cid = (uint16_t)(((uint16_t)e->pdu[4] << 8) | e->pdu[5]);
-				eid = (uint16_t)(((uint16_t)e->pdu[6] << 8) | e->pdu[7]);
-			}
-			zte_bytes_to_hex(e->pdu, hex_len, hex, false);
+			pdu_hex(e, 64U, redact, hex);
 			if (i > 0)
 				sb_puts(&sb, ",");
 			sb_appendf(&sb,
-				   "{\"mono_ns\":%llu,\"dir\":\"%s\",\"len\":%u,\"mic_ok\":%s,"
-				   "\"tci\":%u,\"dev_id\":\"0x%02x\",\"class_id\":%u,\"me_name\":",
+				   "{\"mono_ns\":%llu,\"dir\":\"%s\",\"len\":%u",
 				   (unsigned long long)e->mono_ns,
 				   e->dir == 1U ? "RX" : "TX",
-				   (unsigned int)e->len,
-				   e->mic_ok ? "true" : "false",
-				   (unsigned int)tci,
-				   (unsigned int)dev_id,
-				   (unsigned int)cid);
-			sb_put_json_str(&sb, zte_omci_me_name(cid));
-			sb_appendf(&sb, ",\"entity_id\":%u,\"action\":%u,\"action_name\":",
-				   (unsigned int)eid, (unsigned int)act);
-			sb_put_json_str(&sb, zte_omci_action_name(act));
-			sb_appendf(&sb, ",\"ak\":%s,\"hex\":",
-				   (mt & 0x20U) ? "true" : "false");
+				   (unsigned int)e->len);
+			if (decode_epon_oam_frame(e->pdu, hex_len, &oam)) {
+				append_epon_oam_json(&sb, &oam);
+			} else {
+				uint16_t tci = 0, cid = 0, eid = 0;
+				uint8_t mt = 0, act = 0, dev_id = 0;
+
+				if (hex_len >= 8U) {
+					tci = (uint16_t)(((uint16_t)e->pdu[0] << 8) | e->pdu[1]);
+					mt = e->pdu[2];
+					act = mt & 0x1fU;
+					dev_id = e->pdu[3];
+					cid = (uint16_t)(((uint16_t)e->pdu[4] << 8) | e->pdu[5]);
+					eid = (uint16_t)(((uint16_t)e->pdu[6] << 8) | e->pdu[7]);
+				}
+				sb_appendf(&sb,
+					   ",\"mic_ok\":%s,\"tci\":%u,"
+					   "\"dev_id\":\"0x%02x\",\"class_id\":%u,\"me_name\":",
+					   e->mic_ok ? "true" : "false",
+					   (unsigned int)tci,
+					   (unsigned int)dev_id,
+					   (unsigned int)cid);
+				sb_put_json_str(&sb, zte_omci_me_name(cid));
+				sb_appendf(&sb, ",\"entity_id\":%u,\"action\":%u,\"action_name\":",
+					   (unsigned int)eid, (unsigned int)act);
+				sb_put_json_str(&sb, zte_omci_action_name(act));
+				sb_appendf(&sb, ",\"ak\":%s",
+					   (mt & 0x20U) ? "true" : "false");
+			}
+			sb_puts(&sb, ",\"hex\":");
 			sb_put_json_str(&sb, hex);
 			sb_puts(&sb, "}");
 		}
@@ -1422,38 +2049,51 @@ static int cmd_omci_dump(const char *dev_path, bool as_json)
 		return 0;
 	}
 
-	printf("=== OMCI Ring Snapshot (captured=%u, showing=%u) ===\n",
+	printf("=== OMCI / EPON OAM Ring Snapshot (captured=%u, showing=%u) ===\n",
 	       (unsigned int)cap.total_captured, (unsigned int)cap.count);
 	for (i = 0; i < cap.count && i < ZTE_PON_OMCI_CAP_RING_SIZE; i++) {
 		const struct zte_pon_omci_cap_entry *e = &cap.entries[i];
-		size_t hex_len = e->len < 24U ? e->len : 24U;
-		char hex[56];
-		uint16_t tci = 0, cid = 0, eid = 0;
-		uint8_t mt = 0, act = 0, dev_id = 0;
+		size_t cap_len = e->len < 64U ? e->len : 64U;
+		char hex[2U * 24U + sizeof(PDU_REDACTED)];
+		struct decoded_epon_oam oam;
 
-		if (e->len >= 8U) {
-			tci = (uint16_t)(((uint16_t)e->pdu[0] << 8) | e->pdu[1]);
-			mt = e->pdu[2];
-			act = mt & 0x1fU;
-			dev_id = e->pdu[3];
-			cid = (uint16_t)(((uint16_t)e->pdu[4] << 8) | e->pdu[5]);
-			eid = (uint16_t)(((uint16_t)e->pdu[6] << 8) | e->pdu[7]);
+		pdu_hex(e, 24U, redact, hex);
+		if (decode_epon_oam_frame(e->pdu, cap_len, &oam)) {
+			printf("[%02u] %9.3fs %-2s len=%-3u OAM 0x8809 flags=%#06x %s %s\n",
+			       (unsigned int)i,
+			       (double)e->mono_ns / 1e9,
+			       e->dir == 1U ? "RX" : "TX",
+			       (unsigned int)e->len,
+			       (unsigned int)oam.flags,
+			       oam.summary,
+			       hex);
+		} else {
+			uint16_t tci = 0, cid = 0, eid = 0;
+			uint8_t mt = 0, act = 0, dev_id = 0;
+
+			if (e->len >= 8U) {
+				tci = (uint16_t)(((uint16_t)e->pdu[0] << 8) | e->pdu[1]);
+				mt = e->pdu[2];
+				act = mt & 0x1fU;
+				dev_id = e->pdu[3];
+				cid = (uint16_t)(((uint16_t)e->pdu[4] << 8) | e->pdu[5]);
+				eid = (uint16_t)(((uint16_t)e->pdu[6] << 8) | e->pdu[7]);
+			}
+			printf("[%02u] %9.3fs %-2s len=%-3u mic=%u TCI=%#06x dev=%#04x %s%s %s(%u):%#06x %s\n",
+			       (unsigned int)i,
+			       (double)e->mono_ns / 1e9,
+			       e->dir == 1U ? "RX" : "TX",
+			       (unsigned int)e->len,
+			       (unsigned int)e->mic_ok,
+			       (unsigned int)tci,
+			       (unsigned int)dev_id,
+			       zte_omci_action_name(act),
+			       (mt & 0x20U) ? "Resp" : "",
+			       zte_omci_me_name(cid),
+			       (unsigned int)cid,
+			       (unsigned int)eid,
+			       hex);
 		}
-		zte_bytes_to_hex(e->pdu, hex_len, hex, false);
-		printf("[%02u] %9.3fs %-2s len=%-3u mic=%u TCI=%#06x dev=%#04x %s%s %s(%u):%#06x %s\n",
-		       (unsigned int)i,
-		       (double)e->mono_ns / 1e9,
-		       e->dir == 1U ? "RX" : "TX",
-		       (unsigned int)e->len,
-		       (unsigned int)e->mic_ok,
-		       (unsigned int)tci,
-		       (unsigned int)dev_id,
-		       zte_omci_action_name(act),
-		       (mt & 0x20U) ? "Resp" : "",
-		       zte_omci_me_name(cid),
-		       (unsigned int)cid,
-		       (unsigned int)eid,
-		       hex);
 	}
 	return 0;
 }
@@ -1488,13 +2128,28 @@ static int cmd_diag_snap(const char *dev_path, const char *out_path)
 	return wr == sizeof(snap) ? 0 : 1;
 }
 
-static int cmd_ddm(const char *pon_cfg_path)
+static int cmd_ddm(const char *dev_path, const char *pon_cfg_path, bool raw_flag)
 {
 	struct zte_uci_cfg ucfg;
+	struct zte_pon_info info;
+	struct pon_sysfs_extra ex;
 	struct pon_optical_telemetry opt;
+	bool have_drv = false, pon_active = false;
+	const char *init_stage;
+	int fd, mode_hint;
 
 	(void)zte_load_uci_cfg(pon_cfg_path, "/etc/config/zte-pon", NULL, &ucfg);
-	read_optical_telemetry(ucfg.i2c_bus, zte_detect_active_pon_mode(pon_cfg_path),
+	memset(&info, 0, sizeof(info));
+	fd = open_pon_rdonly(dev_path, &info);
+	if (fd >= 0) {
+		have_drv = true;
+		close(fd);
+	}
+	load_sysfs_extra(ucfg.netdev, &ex);
+	init_stage = resolve_init_stage(have_drv, &info, &ex);
+	pon_active = pon_driver_is_active(have_drv, &info, init_stage);
+	mode_hint = have_drv ? (int)info.pon_mode : zte_detect_active_pon_mode(pon_cfg_path);
+	read_optical_telemetry(ucfg.i2c_bus, mode_hint, pon_active, raw_flag,
 			       ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
 	zte_secure_zero(&ucfg, sizeof(ucfg));
 	printf("chip=%s\ni2c_bus=%s\na2_page=%s\na2_status=%s\n",
@@ -1506,13 +2161,16 @@ static int cmd_ddm(const char *pon_cfg_path)
 	printf("calib_chip=%s\ncalib_partition=%s\ncalib_status=%s\n"
 	       "calib_source=%s\ncalib_requested_mode=%s\ncalib_mode_fallback=%u\n"
 	       "calib_bytes=%u\ncalib_busy=%u\napd_lut_head=%s\n"
+	       "calibrated=%u\nddm_valid=%u\n"
 	       "ddm_tx_offset=%.2f\nddm_rx_offset=%.2f\n",
 	       opt.calib_chip, opt.calib_part, opt.calib_status,
 	       opt.calib_source,
 	       opt.calib_req_mode[0] ? opt.calib_req_mode : "unknown",
 	       opt.calib_mode_fallback ? 1U : 0U,
 	       (unsigned int)opt.calib_bytes, opt.calib_busy ? 1U : 0U,
-	       opt.apd_lut_head, opt.ddm_tx_offset_db, opt.ddm_rx_offset_db);
+	       opt.apd_lut_head,
+	       opt.calibrated ? 1U : 0U, opt.valid_ddm ? 1U : 0U,
+	       opt.ddm_tx_offset_db, opt.ddm_rx_offset_db);
 	if (opt.valid_ddm) {
 		printf("temp_c=%.2f\nvcc_v=%.3f\ntx_bias_ma=%.2f\n"
 		       "tx_power_dbm=%.2f\nrx_power_dbm=%.2f\n"
@@ -2458,6 +3116,38 @@ static int cmd_cred_update(const char *dev_path, const char *pon_cfg_path,
 	return rc;
 }
 
+static int cmd_peers(const char *dev_path, const char *action, bool as_json)
+{
+	const char *why;
+	int fd, err;
+
+	if (action && strcmp(action, "clear") != 0) {
+		fprintf(stderr, "zte-ponctl: unknown peers action '%s'\n", action);
+		return 1;
+	}
+	fd = open_pon_rdonly(dev_path, NULL);
+	err = fd;
+	if (fd >= 0) {
+		err = action ? zte_peers_clear(fd) : zte_peers_show(fd, as_json);
+		close(fd);
+	}
+	if (err >= 0)
+		return 0;
+
+	if (err == -ENOTTY)
+		why = "not supported by the running kernel driver";
+	else if (err == -EOPNOTSUPP)
+		why = "not available in EPON modes";
+	else
+		why = strerror(-err);
+	if (as_json && !action) {
+		printf("{\"supported\":false,\"error\":\"%s\"}\n", why);
+		return 0;
+	}
+	fprintf(stderr, "zte-ponctl: ONU list: %s\n", why);
+	return 1;
+}
+
 static int cmd_watch(const char *dev_path, int secs)
 {
 	int s;
@@ -2563,15 +3253,18 @@ static void print_usage(void)
 		"  reregister               Trigger PLOAM / LOID re-registration\n"
 		"  init | reinit [mode]     Initialize or force-reinit PON MAC/SerDes\n"
 		"  laser <on|off> | stop    Enable or shut down BOSA TX laser\n"
-		"  omci-dump [--json|-j]    Dump last 32 OMCI PDUs from /dev/zte-pon\n"
+		"  omci-dump [--json|-j] [--redact]  Dump last 32 OMCI / EPON 0x8809 OAM PDUs from /dev/zte-pon\n"
+		"                           (--redact leaves out LOID passwords, for sharing)\n"
 		"  diag-snap [out.bin]      Dump opaque binary hardware diagnostic snapshot\n"
-		"  ddm | i2c                Read Semtech GN28L96/GN28L97 optical DDM telemetry\n"
+		"  ddm [--raw] | i2c        Read BOSA optical DDM telemetry (--raw forces uncalibrated read)\n"
 		"  factory [--refresh]      Read parameter tags TAGH0201 factory identity\n"
 		"  apply-mac [--boot] [--refresh]  Apply PON MAC (+0), lan1..lanN (+1..+N), extra GE (+N+1), br-lan LA\n"
 		"  calibrate | recalibrate  Program GN28L96/GN28L97 BOSA LUTs\n"
 		"  calibrate-bin [--force] <blob> [bus]  Program 1028B/1024B binary BOSA image\n"
 		"  datapath | gemport       Show active OMCI T-CONT/GEM/VLAN flows\n"
 		"  l2br [--json|-j]         Show zfp-l2b pure-L2 optical bridge offload status\n"
+		"  peers [--json|-j]        List the ONUs seen on this PON port (deduplicated)\n"
+		"  peers clear              Forget the ONUs recorded so far\n"
 		"  sn|mac|loid|loid-password|regid [val]  Get or set credential\n"
 		"  watch [secs]             Monitor live PON counters (default 15s)\n");
 }
@@ -2593,7 +3286,12 @@ int main(int argc, char **argv)
 	bool refresh_flag = false;
 	bool require_sn = false;
 	bool boot_flag = false;
+	bool raw_flag = false;
+	bool redact_flag = false;
 	int i, pos = 0;
+
+	/* Tag for the syslog lines of any command (send_kernel_cfg, apply) */
+	openlog("zte-ponctl", LOG_PID, LOG_DAEMON);
 
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-j") || !strcmp(argv[i], "--json")) {
@@ -2607,7 +3305,9 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[i], "--boot")) {
 			boot_flag = true;
 		} else if (!strcmp(argv[i], "--raw")) {
-			/* Binary raw output is default for diag-snap */
+			raw_flag = true;
+		} else if (!strcmp(argv[i], "--redact")) {
+			redact_flag = true;
 		} else if ((!strcmp(argv[i], "-d") || !strcmp(argv[i], "--dev")) && i + 1 < argc) {
 			dev_path = argv[++i];
 		} else if ((!strcmp(argv[i], "-c") || !strcmp(argv[i], "--config")) && i + 1 < argc) {
@@ -2664,12 +3364,12 @@ int main(int argc, char **argv)
 		return cmd_apply(dev_path, pon_cfg_path, sock_path, false, NULL, require_sn);
 	}
 	if (!strcmp(sub, "omci-dump"))
-		return cmd_omci_dump(dev_path, json_flag);
+		return cmd_omci_dump(dev_path, json_flag, redact_flag);
 	if (!strcmp(sub, "diag-snap"))
 		return cmd_diag_snap(dev_path, arg1);
 	if (!strcmp(sub, "ddm") || !strcmp(sub, "i2c") || !strcmp(sub, "optical") ||
 	    !strcmp(sub, "unlock"))
-		return cmd_ddm(pon_cfg_path);
+		return cmd_ddm(dev_path, pon_cfg_path, raw_flag);
 	if (!strcmp(sub, "factory"))
 		return cmd_factory(refresh_flag);
 	if (!strcmp(sub, "apply-mac") || !strcmp(sub, "apply_mac"))
@@ -2705,13 +3405,15 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(sub, "dump")) {
 		(void)cmd_status_human(dev_path, pon_cfg_path, sock_path);
-		return cmd_omci_dump(dev_path, false);
+		return cmd_omci_dump(dev_path, false, redact_flag);
 	}
 	if (!strcmp(sub, "sn") || !strcmp(sub, "mac") ||
 	    !strcmp(sub, "pon-mac") || !strcmp(sub, "macaddr") ||
 	    !strcmp(sub, "loid") || !strcmp(sub, "loid-password") ||
 	    !strcmp(sub, "regid"))
 		return cmd_cred_update(dev_path, pon_cfg_path, sock_path, sub, arg1);
+	if (!strcmp(sub, "peers"))
+		return cmd_peers(dev_path, arg1, json_flag);
 	if (!strcmp(sub, "watch"))
 		return cmd_watch(dev_path, arg1 ? atoi(arg1) : 15);
 

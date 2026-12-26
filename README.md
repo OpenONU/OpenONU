@@ -117,12 +117,12 @@ Native **Linux `7.4` Final** support ported from `fxfall/ZWRT` for ZTE's 10G PON
 | **ZTE** | ZXHN F7015TV3 | `zte_f7015tv3` | ZX279133, `nand-ubi` | 1×2.5G + 3×GE, XG-PON, 2×USB | Wired-only |
 | **ZTE** | ZXHN F7015UV3b | `zte_f7015uv3b` | ZX279133, `nand-ubi` | 1×2.5G + 3×GE, 10G PON, 2×USB | Wired-only |
 | **ZTE** | ZXHN G7615 | `zte_g7615` | ZX279132, Syzygy dual-UBI | 1×2.5G + 3×GE, 10G PON, 2×USB | MT7916 Wi-Fi 6 (WOE) + ZTE Mesh |
-| **ZTE** | ZXHN F7615MV3 | `zte_f7615mv3` | ZX279133, Stage-1 initramfs-only | 1×2.5G + 3×GE, 10G PON, 2×USB | MT7916 Wi-Fi 6 (WOE), `.itb` RAM-boot only |
+| **ZTE** | ZXHN F7615MV3 | `zte_f7615mv3` | ZX279133, `nand-ubi` | 1×2.5G + 3×GE, 10G PON, 2×USB | MT7916 Wi-Fi 6 (WOE) |
 | **ZTE** | ZXHN F7615MV30 | `zte_f7615mv30` | ZX279133, `nand-ubi` | 1×2.5G + 3×GE, 10G PON, 2×USB | MT7916 Wi-Fi 6 (WOE) |
 | **ZTE** | ZXHN F7615TV3 | `zte_f7615tv3` | ZX279133, `nand-ubi` | 1×2.5G + 3×GE, 10G PON, 2×USB | MT7916 Wi-Fi 6 (WOE) |
 | **ZTE** | ZXHN F7615UV3b | `zte_f7615uv3b` | ZX279133, `nand-ubi` | 1×2.5G + 3×GE, 10G PON, 2×USB | MT7916 Wi-Fi 6 (WOE) |
 | **ZTE** | ZXHN G7615AV5 | `zte_g7615av5` | ZX279133, `nand-ubi` | 1×2.5G (ZX279201) + 3×GE, Combo PON | MT7916 Wi-Fi 6 (WOE) + FTTR OLT + Mesh + SR LEDs |
-| **ZTE** | ZXHN G7615V2 | `zte_g7615v2` | ZX279133, `nand-ubi` | 1×2.5G (ZX279201) + 3×GE, 10G PON | MT7916 Wi-Fi 6 (WOE) |
+| **ZTE** | ZXHN G7615V2 | `zte_g7615v2` | ZX279133, `nand-ubi` | 1×2.5G (ZX279201) + 3×GE, 10G PON | MT7916 Wi-Fi 6 (WOE) + FTTR OLT + Mesh |
 | **ZTE** | ZXHN G7715V5 | `zte_g7715v5` | ZX279133, `nand-ubi` | 1×2.5G (ZX279201) + 3×GE, 10G PON | QCN9224 Wi-Fi 7 (`ath12k` dual-MAC) |
 
 ### 1.4 Platform D: ZTE ZX279128 (`target/linux/zx279128` · ARMv7 Dual Cortex-A9 · 1 Profile)

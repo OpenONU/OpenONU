@@ -2,10 +2,72 @@
 
 use crate::config::{LoidPadding, Section};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnhancedSecurityPskMode {
+    /// Default ITU/operator derivation: 8-byte serial duplicated to 16 bytes (SN || SN).
+    Serial,
+    /// All-zero 16-byte PSK with real CMAC/HMAC authentication result.
+    Zero,
+    /// Realtek/OEM zero-PSK layout: 48-byte (3-row) ONU challenge and 16 zero bytes in Attr 6.
+    ZeroOem,
+    /// Explicit 16-byte pre-shared key from UCI (32 hex digits).
+    Custom([u8; 16]),
+}
+
+impl EnhancedSecurityPskMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Serial => "sn",
+            Self::Zero => "zero",
+            Self::ZeroOem => "zero_oem",
+            Self::Custom(_) => "custom",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnhancedSecurityCryptoMode {
+    Auto,
+    AesCmac128,
+    HmacSha256,
+    Zte17,
+}
+
+impl EnhancedSecurityCryptoMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::AesCmac128 => "cmac",
+            Self::HmacSha256 => "hmac",
+            Self::Zte17 => "zte17",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OmciHexLogMode {
+    Off,
+    Focused,
+    All,
+}
+
+impl OmciHexLogMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Focused => "focused",
+            Self::All => "all",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct IdentityConfig {
     pub omcc_version: u8,
     pub disable_enhanced_security: bool,
+    pub omci_psk: EnhancedSecurityPskMode,
+    pub enhanced_security_crypto: EnhancedSecurityCryptoMode,
+    pub log_omci_hex: OmciHexLogMode,
     /// Seconds a data path may wait for PLOAM Alloc-IDs before it is reported as failed; 0 never fails.
     pub alloc_id_timeout: u32,
     pub vendor_id: Vec<u8>,
@@ -27,6 +89,9 @@ impl Default for IdentityConfig {
         Self {
             omcc_version: 0xb0,
             disable_enhanced_security: false,
+            omci_psk: EnhancedSecurityPskMode::Serial,
+            enhanced_security_crypto: EnhancedSecurityCryptoMode::Auto,
+            log_omci_hex: OmciHexLogMode::Off,
             alloc_id_timeout: 30,
             vendor_id: b"OWRT".to_vec(),
             equipment_id: b"AN7581-XG-PON-ONU".to_vec(),
@@ -40,6 +105,65 @@ impl Default for IdentityConfig {
             veip_entity_id: None,
         }
     }
+}
+
+fn parse_omci_psk(raw: &str) -> Option<EnhancedSecurityPskMode> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.eq_ignore_ascii_case("sn") || text.eq_ignore_ascii_case("serial") {
+        return Some(EnhancedSecurityPskMode::Serial);
+    }
+    if text.eq_ignore_ascii_case("zero") || text == "0" {
+        return Some(EnhancedSecurityPskMode::Zero);
+    }
+    if text.eq_ignore_ascii_case("zero_oem")
+        || text.eq_ignore_ascii_case("zero-oem")
+        || text.eq_ignore_ascii_case("oem")
+    {
+        return Some(EnhancedSecurityPskMode::ZeroOem);
+    }
+    let hex = text
+        .strip_prefix("hex:")
+        .or_else(|| text.strip_prefix("0x"))
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if hex.len() == 32 {
+        if let Ok(bytes) = decode_hex(hex) {
+            if let Ok(key) = <[u8; 16]>::try_from(bytes.as_slice()) {
+                return Some(EnhancedSecurityPskMode::Custom(key));
+            }
+        }
+    }
+    None
+}
+
+fn parse_enhanced_security_crypto(raw: &str) -> Option<EnhancedSecurityCryptoMode> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.eq_ignore_ascii_case("auto") {
+        return Some(EnhancedSecurityCryptoMode::Auto);
+    }
+    if text.eq_ignore_ascii_case("cmac")
+        || text.eq_ignore_ascii_case("aes_cmac")
+        || text.eq_ignore_ascii_case("aes_cmac_128")
+        || text.eq_ignore_ascii_case("itu16")
+    {
+        return Some(EnhancedSecurityCryptoMode::AesCmac128);
+    }
+    if text.eq_ignore_ascii_case("hmac")
+        || text.eq_ignore_ascii_case("hmac_sha256")
+        || text.eq_ignore_ascii_case("sha256")
+    {
+        return Some(EnhancedSecurityCryptoMode::HmacSha256);
+    }
+    if text.eq_ignore_ascii_case("zte17") {
+        return Some(EnhancedSecurityCryptoMode::Zte17);
+    }
+    None
 }
 
 fn parse_omcc_version(raw: &str) -> Option<u8> {
@@ -71,6 +195,37 @@ impl IdentityConfig {
             }
         }
         config.disable_enhanced_security = section.option("disable_enhanced_security") == Some("1");
+        if let Some(value) = section
+            .option("omci_psk")
+            .filter(|value| !value.trim().is_empty())
+        {
+            match parse_omci_psk(value) {
+                Some(mode) => config.omci_psk = mode,
+                None => println!(
+                    "Invalid OMCI omci_psk {value:?}; using {}",
+                    config.omci_psk.label()
+                ),
+            }
+        }
+        if let Some(value) = section
+            .option("enhanced_security_crypto")
+            .filter(|value| !value.trim().is_empty())
+        {
+            match parse_enhanced_security_crypto(value) {
+                Some(mode) => config.enhanced_security_crypto = mode,
+                None => println!(
+                    "Invalid OMCI enhanced_security_crypto {value:?}; using {}",
+                    config.enhanced_security_crypto.label()
+                ),
+            }
+        }
+        config.log_omci_hex = match section.option("log_omci_hex").map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("all") || v == "2" => OmciHexLogMode::All,
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("focused") || v.eq_ignore_ascii_case("true") => {
+                OmciHexLogMode::Focused
+            }
+            _ => OmciHexLogMode::Off,
+        };
         if let Some(value) = section
             .option("alloc_id_timeout")
             .filter(|value| !value.is_empty())
@@ -282,5 +437,37 @@ mod tests {
                 IdentityConfig::from_section(config.linked_section("omci", "line0").unwrap());
             assert_eq!(identity.omcc_version, expected, "raw={raw:?}");
         }
+    }
+
+    #[test]
+    fn enhanced_security_and_hex_log_options_parse_cleanly() {
+        let config = PonConfig::parse(
+            "config omci 'line0_omci'\n\
+             \toption line 'line0'\n\
+             \toption omci_psk 'zero_oem'\n\
+             \toption enhanced_security_crypto 'hmac'\n\
+             \toption log_omci_hex 'all'\n",
+        )
+        .unwrap();
+        let identity =
+            IdentityConfig::from_section(config.linked_section("omci", "line0").unwrap());
+        assert_eq!(identity.omci_psk, EnhancedSecurityPskMode::ZeroOem);
+        assert_eq!(
+            identity.enhanced_security_crypto,
+            EnhancedSecurityCryptoMode::HmacSha256
+        );
+        assert_eq!(identity.log_omci_hex, OmciHexLogMode::All);
+
+        let focused = PonConfig::parse(
+            "config omci 'line0_omci'\n\
+             \toption line 'line0'\n\
+             \toption omci_psk 'zero'\n\
+             \toption log_omci_hex '1'\n",
+        )
+        .unwrap();
+        let identity_focused =
+            IdentityConfig::from_section(focused.linked_section("omci", "line0").unwrap());
+        assert_eq!(identity_focused.omci_psk, EnhancedSecurityPskMode::Zero);
+        assert_eq!(identity_focused.log_omci_hex, OmciHexLogMode::Focused);
     }
 }

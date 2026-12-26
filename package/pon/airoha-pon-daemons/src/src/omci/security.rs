@@ -217,7 +217,7 @@ pub fn authentication_result(
     identity: &[u8; 8],
     olt_first: bool,
 ) -> Option<Vec<u8>> {
-    if olt_challenges.is_empty() || olt_challenges.len() != onu_challenges.len() {
+    if olt_challenges.is_empty() || onu_challenges.is_empty() {
         return None;
     }
 
@@ -282,7 +282,7 @@ fn session_value(
     olt_first: bool,
     identity: &[u8],
 ) -> Option<[u8; 16]> {
-    if olt_challenges.is_empty() || olt_challenges.len() != onu_challenges.len() {
+    if olt_challenges.is_empty() || onu_challenges.is_empty() {
         return None;
     }
     let olt_bytes: usize = olt_challenges.iter().map(|row| row.len()).sum();

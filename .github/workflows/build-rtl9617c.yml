@@ -286,11 +286,14 @@ jobs:
           - **NEW: DAE v2.1.3 + Detached CO-RE BTF (`vmlinux-btf`) + Honk v0.1.0-beta.8 (`.apk`)**:
             - Baked **`dae` v2.1.3** + **`luci-app-dae`** + **`luci-lib-daeuniverse`** + detached CO-RE BTF (**`vmlinux-btf`** at `/usr/lib/debug/boot/vmlinux*`, ~220 KiB) + ALL eBPF/NFQUEUE/TPROXY/Socket/TUN kernel modules directly into every `.itb` while keeping uncompressed kernel `Image < 16 MiB` and every `.itb < 48 MiB` (strict Plan A U-Boot safety!).
             - Because RTL9617C U-Boot enforces a hard 48 MiB FIT ceiling, **`honk` v0.1.0-beta.8** (with embedded `doona` UI + Clash/Native API), **`luci-app-honk`**, and **`tailscale`** are compiled and attached directly to this Release as standalone `.apk` packages for instant 1-command installation onto the writable UBIFS `rootfs_data` overlay (`apk add --allow-untrusted honk-*.apk luci-app-honk-*.apk` / `apk add --allow-untrusted tailscale-*.apk`) — zero extra dependencies needed!
-          - **Synced Latest Upstream RTL9617C Fixes (2026-12-25)**:
-            - Default `ace_rx=0` non-ACE WFO RX / WAN DeepQ path (`fa50042e2e`), eliminating ACE cache-coherency instability under heavy Wi-Fi/WAN load.
-            - Per-channel indirect register serialization locks (`2a59bb4941`, `ni_ind.c`), preventing concurrent indirect register corruption across NI/FE/L2/L3/PON/QoS paths.
-            - Universal USB storage auto-mount (`fstab` `anon_mount=1` / `auto_mount=1` / `auto_swap=1`).
-          - **Retained Boot & Hardware Fixes**: `pinctrl-taurus` built-in, OEM `ca-ne` quad GPHY `revB` MCU voltage & SRAM `vpatch`, Winbond `W25N04KVZEIR` 512 MiB NAND fix, WDS `AP_VLAN` flowtable fallback, TYFCA1 700 MHz default OPP, `nf_conntrack_max=65536`, 4-chart live LuCI telemetry dashboard, and OpenONU theme fixes.
+          - **Huawei OLT O2-O3-O5 Loop & PON/FTTR Fixes (2026-12-26, `rtl9617c-packages` `58855958` + kernel `58c68ca2`)**:
+            - **`rtl9617c-pon-control` `0.11.0-r23` (`2d7f04f8`) + `luci-app-rtl9617c-pon` `r40`**:
+              - **UCI `vendor_id` override** in `pon-omcid` (fixes Huawei OLT O5→O2-3 +174ms kick when cloning `HWTC` SN — setting `option vendor_id 'FHTT'` or `'OWRT'` avoids closed Huawei ME 350/373 probes).
+              - **OEM Class 332 Attr 5 (48B) & zero-PSK Attr 6 alignment** (`038330f9`, matching Realtek OEM `mib_EnhancedSecCtl.so`).
+              - **Class 263 (`ANI-G`) TEST, G.988 A.3.18 Huawei MA5800T offset, live BOSA DDM, and persisted last LOID auth status** (`f55faa97` + `0f8b6a96`).
+              - **EPON OAM first-frame race, CTC SET/events, and bounded LOID stall recovery** backed by kernel per-LLID epoch-guarded `epon_deregister` sysfs primitive (`58c68ca2`).
+            - **`openwrt-fttr` `r8` + `luci-app-fttr` `r3`**: Fixes G.988 `0x8000` sentinel handling.
+            - **Retained Kernel Fixes**: Default `ace_rx=0` non-ACE WFO RX / WAN DeepQ path, per-channel indirect register serialization locks (`ni_ind.c`), universal USB storage auto-mount, `pinctrl-taurus` built-in, OEM `ca-ne` quad GPHY `revB` MCU voltage & SRAM `vpatch`, Winbond `W25N04KVZEIR` 512 MiB NAND fix, WDS `AP_VLAN` flowtable fallback, TYFCA1 700 MHz default OPP, `nf_conntrack_max=65536`, 4-chart live LuCI telemetry dashboard, and OpenONU theme fixes.
           - **Format**: FIT `.itb` (`-squashfs-sysupgrade.itb` and `-initramfs-recovery.itb`) + optional `honk-*.apk` / `luci-app-honk-*.apk` / `tailscale-*.apk`
 
           ### Supported RTL9617C Devices (10 Profiles)

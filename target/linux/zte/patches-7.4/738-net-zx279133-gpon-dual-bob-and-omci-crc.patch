@@ -133,10 +133,10 @@ zte_gpon.ko and np.ko:
  MODULE_PARM_DESC(epon_stall_recovery,
  		 "Enable EPON/10G-EPON offline MPCP stall L1/L2 auto-recovery (default true)");
 +
-+static bool disable_tx = true;
++static bool disable_tx;
 +module_param(disable_tx, bool, 0444);
 +MODULE_PARM_DESC(disable_tx,
-+		 "Keep PON optical TX and HW init disabled at boot until userspace enables it (default true)");
++		 "Keep PON optical TX and HW init disabled at boot until userspace enables it (default false)");
  
  static __maybe_unused const char *zx279133_pon_rx_mode_name(uint mode)
  {
@@ -354,7 +354,7 @@ zte_gpon.ko and np.ko:
  		}
  		if (pon->txp)
 -			gpiod_set_value_cansleep(pon->txp, enable);
-+			gpiod_set_value_cansleep(pon->txp, pri_enable);
++			gpiod_direction_output(pon->txp, pri_enable);
 +		if (pon->has_aux_gpon_bob)
 +			pon->aux_gpon_tx_synced =
 +				zx279133_pon_sync_aux_gpon_bob(pon, use_aux_gpon,
@@ -369,7 +369,7 @@ zte_gpon.ko and np.ko:
  	}
  	if (pon->txp)
 -		gpiod_set_value_cansleep(pon->txp, enable);
-+		gpiod_set_value_cansleep(pon->txp, pri_enable);
++		gpiod_direction_output(pon->txp, pri_enable);
 +	if (pon->has_aux_gpon_bob)
 +		pon->aux_gpon_tx_synced =
 +			zx279133_pon_sync_aux_gpon_bob(pon, use_aux_gpon,

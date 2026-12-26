@@ -32,7 +32,5 @@ define Device/zte_f7615mv3
 	wpad-openssl \
 	zte-wlan-caldata
   SUPPORTED_DEVICES := zte,f7615mv3 zte,zxhn-f7615mv3
-  IMAGES :=
-  ARTIFACTS :=
 endef
 TARGET_DEVICES += zte_f7615mv3

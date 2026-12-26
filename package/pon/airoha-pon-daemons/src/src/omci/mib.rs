@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::config::{fixed_width, IdentityConfig};
+use super::config::{
+    fixed_width, EnhancedSecurityCryptoMode, EnhancedSecurityPskMode, IdentityConfig,
+};
 use super::protocol::{
     attribute_bit, Encoding, Request, Response, ACTION_CREATE, ACTION_DELETE, ACTION_GET,
     ACTION_GET_ALL_ALARMS, ACTION_GET_ALL_ALARMS_NEXT, ACTION_GET_CURRENT_DATA, ACTION_GET_NEXT,
@@ -220,6 +222,7 @@ fn omci_capability_entity(enhanced_security: bool) -> ManagedEntity {
      */
     for definition in schema::MANAGED_ENTITIES.iter().filter(|definition| {
         (enhanced_security || definition.class_id != CLASS_ENHANCED_SECURITY_CONTROL)
+            && definition.class_id != CLASS_VENDOR_247
             && definition.class_id != CLASS_VENDOR_350
             && definition.class_id != CLASS_VENDOR_351
             && definition.class_id != CLASS_VENDOR_373
@@ -255,6 +258,8 @@ pub struct Mib {
     attribute_value_changes: Vec<AttributeValueChange>,
     test_results: Vec<TestResultNotification>,
     enhanced_security: bool,
+    esc_psk_mode: EnhancedSecurityPskMode,
+    esc_crypto_override: EnhancedSecurityCryptoMode,
     esc_active_mode: ChallengeRowMode,
     esc_active_crypto: EnhancedCrypto,
 }
@@ -295,6 +300,8 @@ impl Mib {
             attribute_value_changes: Vec::new(),
             test_results: Vec::new(),
             enhanced_security: !identity.disable_enhanced_security,
+            esc_psk_mode: identity.omci_psk,
+            esc_crypto_override: identity.enhanced_security_crypto,
             esc_active_mode: ChallengeRowMode::Itu16,
             esc_active_crypto: EnhancedCrypto::AesCmac128,
         };
@@ -430,6 +437,12 @@ impl Mib {
             .read_write(4, vec![0]);
         mib.insert(CLASS_CTC_LOID_AUTH, 0, ctc_auth);
 
+        mib.insert(
+            CLASS_VENDOR_247,
+            0,
+            entity_from_definition(CLASS_VENDOR_247, None)
+                .expect("Vendor class 247 schema is registered"),
+        );
         mib.insert(
             CLASS_VENDOR_350,
             0,
@@ -1058,15 +1071,40 @@ impl Mib {
             .and_then(|entity| entity.attributes.get(&1))
             .map(|attribute| attribute.value.clone())
             .unwrap_or_default();
+        let attr1_cap = security::parse_olt_crypto_caps(&attr1);
         let olt_vendor = self.olt_vendor_id();
-        let (mode, crypto) = security::select_crypto_and_mode(&attr1, &olt_vendor);
+        let (mode, crypto) = match self.esc_crypto_override {
+            EnhancedSecurityCryptoMode::Auto => {
+                security::select_crypto_and_mode(&attr1, &olt_vendor)
+            }
+            EnhancedSecurityCryptoMode::AesCmac128 => {
+                (ChallengeRowMode::Itu16, EnhancedCrypto::AesCmac128)
+            }
+            EnhancedSecurityCryptoMode::HmacSha256 => {
+                (ChallengeRowMode::Itu16, EnhancedCrypto::HmacSha256)
+            }
+            EnhancedSecurityCryptoMode::Zte17 => {
+                (ChallengeRowMode::Zte17, EnhancedCrypto::AesCmac128)
+            }
+        };
 
-        let mut onu_challenges = Vec::with_capacity(olt_rows.len());
-        for row in &olt_rows {
-            let olt_challenge: [u8; 16] = row[1..17].try_into().map_err(|_| ())?;
-            let mut random = [0u8; 16];
-            security::fill_random(&mut random).map_err(|_| ())?;
-            onu_challenges.push(security::onu_random_challenge(&olt_challenge, &random));
+        let mut onu_challenges = Vec::new();
+        if self.esc_psk_mode == EnhancedSecurityPskMode::ZeroOem {
+            /* Realtek OEM mib_EnhancedSecCtl.so emits 3 rows (48 bytes) in Attr 5. */
+            onu_challenges.reserve(3);
+            for _ in 0..3 {
+                let mut random = [0u8; 16];
+                security::fill_random(&mut random).map_err(|_| ())?;
+                onu_challenges.push(random);
+            }
+        } else {
+            onu_challenges.reserve(olt_rows.len());
+            for row in &olt_rows {
+                let olt_challenge: [u8; 16] = row[1..17].try_into().map_err(|_| ())?;
+                let mut random = [0u8; 16];
+                security::fill_random(&mut random).map_err(|_| ())?;
+                onu_challenges.push(security::onu_random_challenge(&olt_challenge, &random));
+            }
         }
 
         let olt_slices: Vec<&[u8]> = olt_rows
@@ -1076,16 +1114,42 @@ impl Mib {
                 ChallengeRowMode::Zte17 => &row[0..17],
             })
             .collect();
-        let psk = security::psk_from_serial(&self.onu_serial);
-        let authentication_result = security::authentication_result(
-            &psk,
-            crypto,
-            &olt_slices,
-            &onu_challenges,
-            &[0; 8],
-            true,
-        )
-        .ok_or(())?;
+        let authentication_result = match self.esc_psk_mode {
+            EnhancedSecurityPskMode::ZeroOem => vec![0u8; 16],
+            EnhancedSecurityPskMode::Serial => {
+                let psk = security::psk_from_serial(&self.onu_serial);
+                security::authentication_result(
+                    &psk,
+                    crypto,
+                    &olt_slices,
+                    &onu_challenges,
+                    &[0; 8],
+                    true,
+                )
+                .ok_or(())?
+            }
+            EnhancedSecurityPskMode::Zero => {
+                let psk = [0u8; 16];
+                security::authentication_result(
+                    &psk,
+                    crypto,
+                    &olt_slices,
+                    &onu_challenges,
+                    &[0; 8],
+                    true,
+                )
+                .ok_or(())?
+            }
+            EnhancedSecurityPskMode::Custom(psk) => security::authentication_result(
+                &psk,
+                crypto,
+                &olt_slices,
+                &onu_challenges,
+                &[0; 8],
+                true,
+            )
+            .ok_or(())?,
+        };
 
         let entity = self
             .entities
@@ -1118,14 +1182,23 @@ impl Mib {
         self.esc_active_mode = mode;
         self.esc_active_crypto = crypto;
 
-        self.queue_table_avc(5, onu_challenges.len() * 16);
-        self.queue_table_avc(6, authentication_result.len());
+        let attr5_bytes = onu_challenges.len() * 16;
+        let attr6_bytes = authentication_result.len();
+        self.queue_table_avc(5, attr5_bytes);
+        self.queue_table_avc(6, attr6_bytes);
         self.queue_avc(9, vec![2]);
+        let attr1_hex: String = attr1.iter().map(|byte| format!("{byte:02x}")).collect();
         println!(
-            "OMCI ME 332 Step 1 ready: rows={} crypto={:?} mode={:?} olt={}",
-            onu_challenges.len(),
+            "OMCI ME 332 Step 1 ready: attr1={} ({}B) attr1_cap=0x{:02x} attr2_rows={} attr5_bytes={} attr6_bytes={} crypto={:?} mode={:?} psk={} olt={}",
+            attr1_hex,
+            attr1.len(),
+            attr1_cap,
+            olt_rows.len(),
+            attr5_bytes,
+            attr6_bytes,
             crypto,
             mode,
+            self.esc_psk_mode.label(),
             if olt_vendor.is_empty() {
                 "unknown"
             } else {
@@ -1198,11 +1271,23 @@ impl Mib {
             }
         }
 
-        let psks = [
-            ("sn||sn", security::psk_from_serial(&self.onu_serial)),
-            ("zero", [0u8; 16]),
-            ("legacy", security::LEGACY_FIXED_PSK),
-        ];
+        let mut psks = Vec::<(&'static str, [u8; 16])>::with_capacity(3);
+        match self.esc_psk_mode {
+            EnhancedSecurityPskMode::Custom(psk) => {
+                /* Do not fall back to default/zero PSKs when an explicit custom PSK is configured. */
+                psks.push(("custom", psk));
+            }
+            EnhancedSecurityPskMode::Zero | EnhancedSecurityPskMode::ZeroOem => {
+                psks.push(("zero", [0u8; 16]));
+                psks.push(("sn||sn", security::psk_from_serial(&self.onu_serial)));
+                psks.push(("legacy", security::LEGACY_FIXED_PSK));
+            }
+            EnhancedSecurityPskMode::Serial => {
+                psks.push(("sn||sn", security::psk_from_serial(&self.onu_serial)));
+                psks.push(("zero", [0u8; 16]));
+                psks.push(("legacy", security::LEGACY_FIXED_PSK));
+            }
+        }
 
         let mut matched = None;
         'search: for (psk_label, psk) in psks {
@@ -1348,7 +1433,18 @@ impl Mib {
     }
 
     fn handle_test(&mut self, request: &Request<'_>) -> Response {
-        let test_type = request.payload.first().copied().unwrap_or(0x07);
+        /*
+         * Support both the general/OEM layout (test type 0x07 in payload[0])
+         * and the ITU-T G.988 A.2.18 / A.3.18 optical line supervision layout
+         * (2-byte test config in payload[0..2], test type bits 3..0 = 0x07 in
+         * payload[2], used by Huawei MA5800 OLTs).
+         */
+        let first = request.payload.first().copied().unwrap_or(0x07);
+        let is_self_test = (first & 0x0f) == 0x07
+            || request
+                .payload
+                .get(2)
+                .is_some_and(|&byte| (byte & 0x0f) == 0x07);
         match request.class_id {
             CLASS_ANI_G => {
                 let entity = self
@@ -1362,7 +1458,17 @@ impl Mib {
                 let Some(anig) = entity else {
                     return self.entity_error(request);
                 };
-                if test_type == 0x07 {
+                println!(
+                    "OMCI ANI-G TEST: entity=0x{:04x} tci=0x{:04x} hdr={:02x}{:02x}{:02x}{:02x} self_test={}",
+                    request.entity_id,
+                    request.tci,
+                    request.payload.first().copied().unwrap_or(0),
+                    request.payload.get(1).copied().unwrap_or(0),
+                    request.payload.get(2).copied().unwrap_or(0),
+                    request.payload.get(3).copied().unwrap_or(0),
+                    is_self_test
+                );
+                if is_self_test {
                     let rx_dbm_002 = anig
                         .attributes
                         .get(&10)
@@ -1408,7 +1514,7 @@ impl Mib {
                 if !self.entities.contains_key(&(CLASS_ONU_G, request.entity_id)) {
                     return self.entity_error(request);
                 }
-                if test_type == 0x07 {
+                if is_self_test {
                     self.test_results.push(TestResultNotification {
                         encoding: request.encoding,
                         tci: request.tci,
@@ -2044,6 +2150,8 @@ mod tests {
             attribute_value_changes: Vec::new(),
             test_results: Vec::new(),
             enhanced_security: true,
+            esc_psk_mode: EnhancedSecurityPskMode::Serial,
+            esc_crypto_override: EnhancedSecurityCryptoMode::Auto,
             esc_active_mode: ChallengeRowMode::Itu16,
             esc_active_crypto: EnhancedCrypto::AesCmac128,
         }
@@ -3266,5 +3374,91 @@ mod tests {
             Some(RESULT_UNKNOWN_INSTANCE)
         );
         assert!(!mib.take_pending_olt_reboot());
+    }
+
+    #[test]
+    fn ani_g_test_supports_huawei_a318_offset_and_me247_get_succeeds() {
+        let mut mib = Mib::from_identity(&IdentityConfig::default());
+
+        /* ITU-T G.988 A.2.18 / A.3.18: 2-byte test config + byte 2 self-test 0x07. */
+        let mut a318_payload = [0u8; 32];
+        a318_payload[2] = 0x07;
+        let test_req = Request {
+            encoding: Encoding::Baseline,
+            tci: 0xb6ad,
+            message_type: 0x52,
+            action: ACTION_TEST,
+            class_id: CLASS_ANI_G,
+            entity_id: 1,
+            attribute_mask: 0,
+            payload: &a318_payload,
+            content: &a318_payload[2..],
+        };
+        assert_eq!(mib.dispatch(&test_req).result(), Some(RESULT_SUCCESS));
+        let results = mib.take_test_results();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].tci, 0xb6ad);
+        assert_eq!(results[0].body.len(), 15);
+
+        /* ZTE Combo OLT Get ME 247:0 mask=0x2000 (Attr 3) must succeed without MIB upload pollution. */
+        let get_247 = Request {
+            encoding: Encoding::Baseline,
+            tci: 0x2544,
+            message_type: 0x49,
+            action: ACTION_GET,
+            class_id: CLASS_VENDOR_247,
+            entity_id: 0,
+            attribute_mask: 0x2000,
+            payload: &[0x20, 0x00],
+            content: &[],
+        };
+        assert_eq!(mib.dispatch(&get_247).result(), Some(RESULT_SUCCESS));
+    }
+
+    #[test]
+    fn enhanced_security_zero_oem_and_crypto_override_work() {
+        let mut identity = IdentityConfig::default();
+        identity.omci_psk = EnhancedSecurityPskMode::ZeroOem;
+        identity.enhanced_security_crypto = EnhancedSecurityCryptoMode::AesCmac128;
+        let mut mib = Mib::from_identity(&identity);
+
+        let mut cap = [0u8; 16];
+        cap[15] = 0x03;
+        let set_cap = Request {
+            encoding: Encoding::Baseline,
+            tci: 1,
+            message_type: 0x48,
+            action: ACTION_SET,
+            class_id: CLASS_ENHANCED_SECURITY_CONTROL,
+            entity_id: 0,
+            attribute_mask: attribute_bit(1).unwrap(),
+            payload: &cap,
+            content: &cap,
+        };
+        assert_eq!(mib.dispatch(&set_cap).result(), Some(RESULT_SUCCESS));
+
+        let mut olt_row = vec![1u8];
+        olt_row.extend_from_slice(&[0x33u8; 16]);
+        let set_chal = Request {
+            attribute_mask: attribute_bit(2).unwrap(),
+            payload: &olt_row,
+            content: &olt_row,
+            ..set_cap
+        };
+        assert_eq!(mib.dispatch(&set_chal).result(), Some(RESULT_SUCCESS));
+
+        let one = [1u8];
+        let trigger1 = Request {
+            attribute_mask: attribute_bit(3).unwrap(),
+            payload: &one,
+            content: &one,
+            ..set_cap
+        };
+        assert_eq!(mib.dispatch(&trigger1).result(), Some(RESULT_SUCCESS));
+
+        let esc = &mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)];
+        assert_eq!(esc.attributes[&4].value, vec![EnhancedCrypto::AesCmac128 as u8]);
+        assert_eq!(esc.attributes[&5].table_rows.len(), 3);
+        assert_eq!(esc.attributes[&6].table_rows[&vec![1]], vec![0u8; 16]);
     }
 }

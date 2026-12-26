@@ -22,9 +22,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use self::backend::DataPathBackend;
+use self::config::OmciHexLogMode;
 use self::control::{start_server, StatusHub};
 use self::mib::{Mib, CLASS_CTC_LOID_AUTH};
-use self::protocol::{Request, Response, ACTION_REBOOT, ACTION_SET, ACTION_TEST};
+use self::protocol::{
+    Request, Response, ACTION_REBOOT, ACTION_SET, ACTION_SYNCHRONIZE_TIME, ACTION_TEST,
+};
 use crate::runtime::{interface_carrier_up, parent_interface_name, reregister_pon_interface};
 use crate::transport::{line_is_down, PacketSocket, PACKET_OUTGOING};
 
@@ -128,6 +131,36 @@ fn cache_insert(cache: &mut VecDeque<CachedResponse>, frame: &[u8], response: &R
     });
 }
 
+fn format_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn should_log_omci_hex(
+    mode: OmciHexLogMode,
+    class_id: u16,
+    action: u8,
+    result: Option<u8>,
+) -> bool {
+    match mode {
+        OmciHexLogMode::Off => false,
+        OmciHexLogMode::All => true,
+        OmciHexLogMode::Focused => {
+            matches!(
+                class_id,
+                247 | 332 | 350 | 351 | 373 | 0xffb1 | 0xfff9 | 0xfffa
+            ) || action == ACTION_TEST
+                || action == ACTION_REBOOT
+                || action == ACTION_SYNCHRONIZE_TIME
+                || matches!(result, Some(code) if code != 0)
+        }
+    }
+}
+
 pub fn run_agent(
     interface: &str,
     mut identity: IdentityConfig,
@@ -136,6 +169,9 @@ pub fn run_agent(
     let loid_configured = !identity.loid.is_empty();
     let omcc_version = identity.omcc_version;
     let disable_enhanced_security = identity.disable_enhanced_security;
+    let omci_psk_label = identity.omci_psk.label();
+    let esc_crypto_label = identity.enhanced_security_crypto.label();
+    let log_omci_hex = identity.log_omci_hex;
     let mut backend = DataPathBackend::for_omci_interface(interface, identity.alloc_id_timeout)?;
     if let Some(serial) = backend.active_serial_number()? {
         identity.serial_number = serial.to_vec();
@@ -158,12 +194,15 @@ pub fn run_agent(
     let mut olt_reboot_guard = OltRebootGuard::default();
 
     println!(
-        "OMCI agent started: interface={} control_socket={} loid_configured={} omcc_version=0x{:02x} disable_enhanced_security={}",
+        "OMCI agent started: interface={} control_socket={} loid_configured={} omcc_version=0x{:02x} disable_enhanced_security={} omci_psk={} enhanced_security_crypto={} log_omci_hex={}",
         interface,
         control_socket.display(),
         loid_configured,
         omcc_version,
-        disable_enhanced_security
+        disable_enhanced_security,
+        omci_psk_label,
+        esc_crypto_label,
+        log_omci_hex.label()
     );
 
     loop {
@@ -318,6 +357,24 @@ pub fn run_agent(
         }
         let result = response.result();
         status.record_tx(&request, result, retransmission);
+        if should_log_omci_hex(log_omci_hex, request.class_id, request.action, result) {
+            println!(
+                "OMCI HEX RX class={} entity=0x{:04x} act=0x{:02x} mask=0x{:04x} raw={}",
+                request.class_id,
+                request.entity_id,
+                request.action,
+                request.attribute_mask,
+                format_hex(received.bytes)
+            );
+            println!(
+                "OMCI HEX TX class={} entity=0x{:04x} act=0x{:02x} res={:?} raw={}",
+                request.class_id,
+                request.entity_id,
+                request.action,
+                result,
+                format_hex(response.as_bytes())
+            );
+        }
         if requested_reboot && olt_reboot_due.is_none() {
             olt_reboot_due = Some(Instant::now() + OLT_REBOOT_DELAY);
         }
@@ -338,6 +395,14 @@ pub fn run_agent(
                 }
                 return Err(error);
             }
+            if log_omci_hex != OmciHexLogMode::Off {
+                println!(
+                    "OMCI HEX TEST_RESULT class={} entity=0x{:04x} raw={}",
+                    test_result.class_id,
+                    test_result.entity_id,
+                    format_hex(notification.as_bytes())
+                );
+            }
         }
 
         for change in attribute_value_changes {
@@ -356,6 +421,15 @@ pub fn run_agent(
                     break;
                 }
                 return Err(error);
+            }
+            if log_omci_hex != OmciHexLogMode::Off {
+                println!(
+                    "OMCI HEX AVC class={} entity=0x{:04x} mask=0x{:04x} raw={}",
+                    change.class_id,
+                    change.entity_id,
+                    change.attribute_mask,
+                    format_hex(notification.as_bytes())
+                );
             }
         }
     }

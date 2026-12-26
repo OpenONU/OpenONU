@@ -736,6 +736,14 @@ const XGPON_US_MGMT_PM_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_only(7, 4).runtime_only(),
 ];
 
+/* ZTE Combo OLTs query vendor class 247 singleton 0 (e.g. mask 0x2000 = attr 3) via GET. */
+const VENDOR_247_ATTRIBUTES: &[AttributeDefinition] = &[
+    AttributeDefinition::read_only(1, 2).runtime_only(),
+    AttributeDefinition::read_only(2, 2).runtime_only(),
+    AttributeDefinition::read_only(3, 2).runtime_only(),
+    AttributeDefinition::read_only(4, 2).runtime_only(),
+];
+
 /* Huawei OLTs query and configure vendor class 350 (ONT Image Mode) singleton 0 via GET/SET. */
 const VENDOR_350_ATTRIBUTES: &[AttributeDefinition] = &[
     AttributeDefinition::read_write(1, 1).runtime_only(),
@@ -992,7 +1000,7 @@ pub static MANAGED_ENTITIES: &[ManagedEntityDefinition] = &[
         name: "Vendor class 247",
         origin: ManagedEntityOrigin::Onu,
         actions: ACTIONS_GET,
-        attributes: &[],
+        attributes: VENDOR_247_ATTRIBUTES,
     },
     ManagedEntityDefinition {
         class_id: CLASS_ONU_G,

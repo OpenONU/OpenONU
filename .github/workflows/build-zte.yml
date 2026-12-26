@@ -202,9 +202,9 @@ jobs:
           ls -lh release_out/
           SYS_COUNT=$(ls -1 release_out/*-squashfs-sysupgrade.bin 2>/dev/null | wc -l)
           INIT_COUNT=$(ls -1 release_out/*-initramfs.itb 2>/dev/null | wc -l)
-          echo "Built sysupgrade .bin count: $SYS_COUNT (expected 16; zte_f7615mv3 is Stage-1 initramfs-only)"
+          echo "Built sysupgrade .bin count: $SYS_COUNT (expected 17; F7615MV3 promoted to formal nand-ubi)"
           echo "Built initramfs .itb count: $INIT_COUNT (expected 17)"
-          test "$SYS_COUNT" -eq 16
+          test "$SYS_COUNT" -eq 17
           test "$INIT_COUNT" -eq 17
 
       - name: Upload ZTE ZX279133 firmware artifacts
@@ -255,10 +255,18 @@ jobs:
           cat << 'NOTES' > release_notes.md
           ### OpenONU ZTE ZX279133 / ZX279132 Firmware Build Summary
           - **Kernel**: **Linux 7.4 Final** (`linux-7.4.tar.xz`, upgraded from 7.4-rc6; ported from `fxfall/ZWRT`)
-          - **NEW ZX279133 Boards (+2 -> 17 Profiles)**: Added **Skyworth SK-D847N** (`skyworth_sk-d847n`, MT7916 Wi-Fi 6 + WOE) and **ZTE ZXHN F7615TV3** (`zte_f7615tv3`, MT7916 Wi-Fi 6 + WOE).
+          - **7615 PON TX Laser & Optical Bring-up Fixes (Synced from `fxfall/ZWRT` 2026-12-26)**:
+            - Enabled PON optical master switch by default (`pon.main.enabled='1'`, kernel `npu-pon disable_tx=0` by default) and auto-default dual-BoB boards to GPON (`6f8ad196`) — fixes fresh-flashed 7615 devices stuck in O3 with normal RX light and dark TX laser.
+            - Fixed inverted `opsd-gpios` polarity (`GPIO_ACTIVE_LOW`) on `zte_g7615` / `sk-d849n-cu` / `sk-d840n` / `star_sg350h` + unwired `bosa_opsd=na` reporting (`5300a814`).
+            - Fixed ZX279132 (`G7615`) `pinctrl+0x08` `opsd/txp/pon_ben` mux (removed `!pon->dev->pins` guard) and switched primary BoB laser enable to `gpiod_direction_output()` (`a7a53ad7`).
+            - Synced `zte-pon-tools` `r32` & `luci-app-zte-pon` `r44`: dark-laser root-cause diagnostics in LuCI, chip-verified `/etc/zte-pon/bob/` override, GN28L96 BOSA + tag 2182 SN support, custom-PSK zero-fallback hardening, and OMCI Reboot / CTC ResetONU link re-registration.
+          - **China Unicom `ZXHN G7615V2` Full FTTR Mini-OLT Support + `zte-fttrd` `r35` & `luci-app-zte-fttr` `r13`**:
+            - Enabled complete downstream FTTR mini-OLT hardware wiring on **`zte_g7615v2`** (ZX279201 1.244G `zte,pon-serdes-profile-v2`, `fttr_i2c`, `ux3326-reset-gpios`, `led-fttr`, `zte-fttrd`, `luci-app-zte-fttr`, `zte-meshd`, `luci-app-zte-mesh`) + MFD GPIO direction bit fix (`a42384d7`) and laser failsafe lease (`9012e177`).
+            - Upgraded `zte-fttrd` to `r35` (UX3326 temperature compensation, hardware SR-DBA engine, fast dark-slave offline detection, G7615AV5 `0xffffffff` stock RX profile, optional slave LOID auth).
+          - **Promoted `ZXHN F7615MV3` (`zte_f7615mv3`) to Formal Persistent `nand-ubi` Support**: Fixed 2.5G PHY reset GPIO (`gpio1.0`), added hardware-verified front-panel LEDs, and now builds both `squashfs-sysupgrade.bin` and `initramfs.itb`.
           - **DAE v2.1.3 + Honk v0.1.0-beta.8 (embedded doona UI + Clash/Native API)**: Pre-installed `dae` + `honk` + `luci-app-dae` + `luci-app-honk` + `luci-lib-daeuniverse` on all 17 ZX279133/ZX279132 boards, while preserving all native nftables TPROXY / Socket / NFQUEUE / `kmod-npu-tun` kernel modules.
           - **FullCone NAT & Auto-Mount**: Enabled `CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y` in ZX279133 kernel for `kmod-nft-fullcone`, and enabled universal USB storage auto-mount (`anon_mount=1` / `auto_mount=1` / `auto_swap=1`).
-          - **Formats**: `*-squashfs-sysupgrade.bin` (16 flashable profiles) + `*-initramfs.itb` (all 17 RAM-boot recovery profiles; `zte_f7615mv3` is Stage-1 initramfs-only).
+          - **Formats**: `*-squashfs-sysupgrade.bin` (all 17 flashable profiles) + `*-initramfs.itb` (all 17 RAM-boot recovery profiles).
 
           ### Supported ZTE ZX279133 / ZX279132 Devices (17 Profiles)
           | Profile | Board | SoC / Flash Layout | Interfaces | Wireless / Extra |
@@ -273,12 +281,12 @@ jobs:
           | `zte_f7015tv3` | ZTE ZXHN F7015TV3 | ZX279133, `nand-ubi` | 1× 2.5G + 3× GE, XG-PON, 2× USB | Wired-only |
           | `zte_f7015uv3b` | ZTE ZXHN F7015UV3b | ZX279133, `nand-ubi` | 1× 2.5G + 3× GE, 10G PON, 2× USB | Wired-only |
           | `zte_g7615` | ZTE ZXHN G7615 | ZX279132, Syzygy dual-UBI | 1× 2.5G + 3× GE, 10G PON, 2× USB | MT7916 Wi-Fi 6 (WOE) + ZTE Mesh |
-          | `zte_f7615mv3` | ZTE ZXHN F7615MV3 | ZX279133, Stage-1 initramfs-only | 1× 2.5G + 3× GE, 10G PON, 2× USB | MT7916 Wi-Fi 6 (WOE), RAM-boot `.itb` only |
+          | `zte_f7615mv3` | ZTE ZXHN F7615MV3 | ZX279133, `nand-ubi` | 1× 2.5G + 3× GE, 10G PON, 2× USB | MT7916 Wi-Fi 6 (WOE) |
           | `zte_f7615mv30` | ZTE ZXHN F7615MV30 | ZX279133, `nand-ubi` | 1× 2.5G + 3× GE, 10G PON, 2× USB | MT7916 Wi-Fi 6 (WOE) |
           | `zte_f7615tv3` | ZTE ZXHN F7615TV3 | ZX279133, `nand-ubi` | 1× 2.5G + 3× GE, 10G PON, 2× USB | MT7916 Wi-Fi 6 (WOE) |
           | `zte_f7615uv3b` | ZTE ZXHN F7615UV3b | ZX279133, `nand-ubi` | 1× 2.5G + 3× GE, 10G PON, 2× USB | MT7916 Wi-Fi 6 (WOE) |
           | `zte_g7615av5` | ZTE ZXHN G7615AV5 | ZX279133, `nand-ubi` | 1× 2.5G (ZX279201) + 3× GE, Combo PON | MT7916 Wi-Fi 6 (WOE) + FTTR OLT + Mesh + SR LEDs |
-          | `zte_g7615v2` | ZTE ZXHN G7615V2 | ZX279133, `nand-ubi` | 1× 2.5G (ZX279201) + 3× GE, 10G PON | MT7916 Wi-Fi 6 (WOE) |
+          | `zte_g7615v2` | ZTE ZXHN G7615V2 | ZX279133, `nand-ubi` | 1× 2.5G (ZX279201) + 3× GE, 10G PON | MT7916 Wi-Fi 6 (WOE) + **FTTR OLT** + Mesh |
           | `zte_g7715v5` | ZTE ZXHN G7715V5 | ZX279133, `nand-ubi` | 1× 2.5G (ZX279201) + 3× GE, 10G PON | QCN9224 Wi-Fi 7 (`ath12k` dual-MAC) |
 
           > **Note**: Always back up vendor calibration partitions (`parameter tags`, `wlan`, `usercfg`) and verify `cat /tmp/sysinfo/board_name` + `SHA256SUMS.txt` before flashing (`sysupgrade -T <image>`). For `zte_g7615` (ZX279132), Syzygy dual-UBI U-Boot is required before flashing `sysupgrade.bin`. Built from commit `${{ github.sha }}`.

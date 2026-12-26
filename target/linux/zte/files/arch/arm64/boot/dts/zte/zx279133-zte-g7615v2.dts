@@ -10,7 +10,6 @@
  *              ttyAMA0 @ 115200 (earlyprintk=pl011,0x10d0d000, vid=77)
  *  - Memory:   512 MiB DDR @ 0x80000000:
  *                * 0x8f800000..0x8fa00000  ipsec_reserved    2 MiB (BTTL SEC)
- *                * 0x91000000..0x93000000  se_ddr_reserved  32 MiB (unified PON NPU SE-DDR)
  *                * 0x93000000..0x95000000  woe_ddr_reserved 32 MiB (Wi-Fi WOE offload)
  *                * 0x9ff70000..0xa0000000  secmon_reserved 576 KiB (EL3 patch=9ff70000)
  *  - Flash:    256 MiB SPI-NAND on &spifc (128 KiB eraseblock). Stock layout:
@@ -64,11 +63,23 @@
 /dts-v1/;
 
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/input/input.h>
 #include "zx279133-xgpon-onu.dtsi"
 
 / {
 	model = "ZTE ZXHN G7615V2";
 	compatible = "zte,g7615v2", "zte,zxhn-g7615v2", "zte,zx279133";
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio1 9 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+	};
 
 	aliases {
 		led-boot = &led_power;
@@ -159,13 +170,19 @@
 			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
 			default-state = "off";
 		};
+
+		led-fttr {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "fttr";
+			gpios = <&zx279201 1 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
 	};
 
 	reserved-memory {
 		/*
-		 * Keep se_ddr_reserved uniformly at 0x91000000 (inherited from
-		 * zx279133-xgpon-onu.dtsi) across all PON models, and carve out a
-		 * dedicated 32 MiB window at 0x93000000 for Wi-Fi WOE (woe@19200000).
+		 * Carve out a dedicated 32 MiB window at 0x93000000 for Wi-Fi WOE
+		 * (woe@19200000).
 		 */
 		woe_ddr_reserved: buffer@93000000 {
 			reg = <0x0 0x93000000 0x0 0x02000000>;
@@ -177,6 +194,22 @@
 			reg = <0x0 0x9ff70000 0x0 0x00090000>;
 			no-map;
 		};
+	};
+
+	/*
+	 * Downstream FTTR mini-OLT UX3326 BoB I2C bus on p0-8 (gpio0.9 SCL) /
+	 * p0-9 (gpio0.10 SDA). Node name intentionally omits "pon" so upstream
+	 * zte_find_pon_i2c_bus() never confuses UX3326 with GN28L97/GN28L95.
+	 */
+	fttr_i2c: i2c-fttr-bob {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gpio0 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gpio0 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&fttr_i2c_pins>;
 	};
 
 	soc {
@@ -200,6 +233,16 @@
  */
 &pinctrl {
 	zte,pad-cfg = <0x6c 0x228a2890>;
+
+	fttr_i2c_pins: fttr-i2c-pins {
+		pins = "p0-8", "p0-9";
+		function = "gpio";
+	};
+};
+
+/* CPU DVFS uses only PWM0 (p0-13); release p0-8/p0-9 for fttr_i2c SCL/SDA. */
+&pwm_pins {
+	pins = "p0-13";
 };
 
 &usb2 {
@@ -224,7 +267,17 @@
 		spi-cpha;
 		zte,split-write;
 		zte,frame-gap-us = <12>;
+		zte,miniolt-enable;
+		/*
+		 * The stock driver of this board receives the FTTR upstream at 1.244G
+		 * only, so there are no 2.488G symmetric slaves either.
+		 */
+		zte,pon-serdes-profile-v2;
 		phy-handle = <&rtl8221b>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		zte,fttr-i2c = <&fttr_i2c>;
+		ux3326-reset-gpios = <&zx279201 6 GPIO_ACTIVE_LOW>;
 
 		ports {
 			#address-cells = <1>;
@@ -294,15 +347,18 @@
 };
 
 /*
- * 2.5G lan1 (RTL8226B/RTL8221B @ MDIO0 PHY1) hangs off ZX279201 XMAC3/SerDes3;
- * SoC XMAC0/XPCS0/uni_serdes runs 10GBASE-R with hardware 0x0703 tagging
- * (UNI 57, PPU zfp-x2g5) to companion XMAC0. Do NOT set zte,woe-ext-desc-32b
- * here so MT7916 uses 16B WOE cleanly alongside UNI 57.
+ * 2.5G lan1 (RTL8226B/RTL8221B @ MDIO0 PHY1) hangs off ZX279201 XMAC3/SerDes3
+ * and FTTR downstream GPON mini-OLT (fttr0 UNI56 0x0702 + mini-olt 0x0701)
+ * shares the SoC XMAC0/XPCS0/uni_serdes 10GBASE-R 4-TPID trunk alongside
+ * 0x0703 UNI57. Do NOT set zte,woe-ext-desc-32b here so MT7916 uses 16B WOE
+ * cleanly alongside UNI 57.
  */
 &nppt {
 	label = "eth0";
 	zte,companion-port;
 	zte,companion-lan = <&zx201_lan>;
+	zte,companion-miniolt;
+	zte,companion-fttr;
 	phy-mode = "10gbase-r";
 
 	fixed-link {
