@@ -4769,7 +4769,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +}
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
-@@ -0,0 +1,5493 @@
+@@ -0,0 +1,5517 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 / ZX279133 Hardware Wi-Fi Offload Engine (WOE) Backend
@@ -7577,7 +7577,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		}
 +
 +		/* Program HW TX doorbell trigger threshold/timeout & enable TX/RX timeouts */
-+		writel(16U, w->base + ZX133_WOE_TX_TRIG_THD(ring));
++		writel(4U, w->base + ZX133_WOE_TX_TRIG_THD(ring));
 +		writel(0x32U, w->base + ZX133_WOE_TX_TRIG_TO(ring));
 +		v = readl(w->base + ZX133_WOE_TIMEOUT_EN);
 +		writel(v | BIT(1U + ring) | BIT(7U + band) | BIT(10U + ring),
@@ -8134,6 +8134,30 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +				     woe_id, pre_bp_rd, post_bp_rd, post_bp_wr,
 +				     pre_fifo, post_fifo, post_tok_rd,
 +				     post_tok_wr);
++		/* V6 SER re-arm: SER leaves the 0-CPU TX engine halted
++		 * (cpu_dmad_rd frozen, txd_rd frozen, bp/tok rings full of
++		 * credits). Re-enable ENABLE|TX_EN before returning.
++		 */
++		{
++			u32 cval = readl(w->base + ZX133_WOE_CTRL);
++			u32 want = cval | ZTE_WOE_CTRL_ENABLE | ZTE_WOE_CTRL_TX_EN;
++
++			if (want != cval)
++				writel(want, w->base + ZX133_WOE_CTRL);
++			(void)readl(w->base + ZX133_WOE_CTRL);
++			dev_info_ratelimited(w->dev,
++					     "WOE%u SER re-arm ctrl %#010x->%#010x cpu_dmad=%u/%u txd_rd=%u tok_rd=%u\n",
++					     woe_id, cval,
++					     readl(w->base + ZX133_WOE_CTRL),
++					     readl(w->base +
++						    ZX133_WOE_TX_CPU_DMAD_RD_UPD(band)),
++					     readl(w->base +
++						    ZX133_WOE_TX_CPU_DMAD_WR(band)),
++					     readl(w->base +
++						    ZX133_WOE_TX_TXD_RING_RD(ring)),
++					     readl(w->base +
++						    ZX133_WOE_TX_TOK_RING_RD(band)));
++		}
 +		/* TX_PTR_CLR_RDY has restarted the shared TKPLA_WRP */
 +		zte_woe_133_resync_tkpla(w);
 +		return 0;

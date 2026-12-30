@@ -1,0 +1,365 @@
+diff --git a/include/linux/zte_woe.h b/include/linux/zte_woe.h
+--- a/include/linux/zte_woe.h
++++ b/include/linux/zte_woe.h
+@@ -449,12 +449,15 @@
+ 	u32 tx_buf_size;
+ };
+ 
++#define ZTE_WOE_MAX_IDM_QUEUES		24U
++
+ struct zte_wifi_rx_trap_info {
+ 	u8 trap_type;		/* 0x62 = Origin Desc, 0x63 = Reorder Desc */
+ 	u8 trap_reason;
+ 	u8 source_port;		/* 49 (WOE0/Band0) .. 54 */
+ 	u8 reorder_flag;	/* 1 if IDM desc word1 BIT(29) is set */
+ 	u8 low_power_flag;	/* 1 if Queue 15 13B low-power RX_DMAD */
++	u8 queue_id;		/* IDM RX hardware queue index 0..23 */
+ };
+ 
+ typedef void (*zte_wifi_rx_trap_cb_t)(void *priv,
+@@ -509,6 +512,7 @@
+ void zte_woe_unregister_wifi_ops(u32 woe_id);
+ int zte_woe_tx_free_batch(u32 woe_id, const u16 *tokens, unsigned int count,
+ 			  u32 cpu_tx_in_flight);
++int zte_woe_tx_resync_pointers(u32 woe_id, u32 *fix_mask);
+ int zte_woe_handle_tx_done(u32 woe_id, u32 hw_didx);
+ int zte_woe_sync_tx_done(u32 woe_id);
+ int zte_woe_submit_cpu_dmad(u32 woe_id, u32 wr_idx);
+@@ -531,6 +535,9 @@
+ 	u32 in_flight_tokens;
+ 	u32 token_depth;
+ 	u64 tx_free_batches;
++	u32 tok_rd;
++	u32 bp_rd;
++	u32 txd_rd;
+ 	bool valid;
+ };
+ 
+@@ -599,6 +606,8 @@
+ int zte_woe_ba_alloc_and_setup_sync(u16 wcid, u8 vport, u8 tid, u16 win_size,
+ 				    u16 ssn, u8 max_amsdu);
+ int zte_woe_ba_downgrade_to_sw(u16 wcid, u8 vport, u8 tid, u16 *out_ssn);
++int zte_woe_ba_downgrade_to_sw_ex(u16 wcid, u8 vport, u8 tid,
++				  u16 *out_pre_ssn, u16 *out_post_ssn);
+ void zte_woe_ba_delete(u16 wcid, u8 vport, u8 tid);
+ void zte_woe_ba_bar_ssn_update(u16 wcid, u8 vport, u8 tid, u16 ssn);
+ int zte_woe_ba_query(u16 wcid, u8 vport, u8 tid, int *baid, u16 *cur_ssn);
+@@ -611,6 +620,7 @@
+ void zte_wifi_unregister_rx_recycle_cb(u32 woe_id);
+ void zte_wifi_poll_rx_recycle(u32 woe_id);
+ bool zte_wifi_sta_is_hw_active(const u8 *mac, unsigned long max_age_jiffies);
++void zte_wifi_note_sta_hw_active(u16 wcid, u8 vport, const u8 *mac);
+ 
+ /* OEM ZTE/MTK mt_wifi WOE symbol compatibility exports */
+ int woeSetTxWrPtrAddr(u32 woe_id, u32 pci_cidx_pa);
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -8280,7 +8280,9 @@
+  *     cleanly to the free pool.
+  */
+ int zx279133_np_reorder_downgrade_ba_locked(struct zx279133_eth *eth, u8 baid,
+-					    u16 *out_ssn, bool *out_vld)
++					    u16 *out_pre_ssn, bool *out_pre_vld,
++					    u16 *out_post_ssn,
++					    bool *out_post_vld)
+ {
+ 	u32 sta_off = (baid < 32U) ? ZTE_REORDER_STA_31_0 :
+ 				     ZTE_REORDER_STA_63_32;
+@@ -8291,10 +8293,14 @@
+ 	int ret = 0;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
+-	if (out_ssn)
+-		*out_ssn = 0;
+-	if (out_vld)
+-		*out_vld = false;
++	if (out_pre_ssn)
++		*out_pre_ssn = 0;
++	if (out_pre_vld)
++		*out_pre_vld = false;
++	if (out_post_ssn)
++		*out_post_ssn = 0;
++	if (out_post_vld)
++		*out_post_vld = false;
+ 
+ 	spin_lock_bh(&eth->wifi_reorder_lock);
+ 	if (!eth->hardware_prepared || !eth->wifi_reorder_enabled) {
+@@ -8323,16 +8329,17 @@
+ 		post_ssn = (u16)(((((u64)d1 << 32) | d0) >> 21) & 0xfffU);
+ 	}
+ 
++	if (pre_vld) {
++		if (out_pre_ssn)
++			*out_pre_ssn = pre_ssn;
++		if (out_pre_vld)
++			*out_pre_vld = true;
++	}
+ 	if (post_vld) {
+-		if (out_ssn)
+-			*out_ssn = post_ssn;
+-		if (out_vld)
+-			*out_vld = true;
+-	} else if (pre_vld) {
+-		if (out_ssn)
+-			*out_ssn = pre_ssn;
+-		if (out_vld)
+-			*out_vld = true;
++		if (out_post_ssn)
++			*out_post_ssn = post_ssn;
++		if (out_post_vld)
++			*out_post_vld = true;
+ 	}
+ 
+ 	val = BIT(31) | ((u32)(baid & 0x3fU) << 25) |
+diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -1555,6 +1555,56 @@
+ 		rcu_read_unlock();
+ 	}
+ }
++
++/*
++ * O(1) WCID-verified pure-L2 Bridge FDB keepalive hook: invoked ONLY when
++ * genuine hardware TX_FREE / WTBL RX airtime positive deltas are observed
++ * (rate-limited by caller), preventing 300s br-lan FDB aging stalls on 0-CPU
++ * L2 WOE streams without ever extending FDB lifetime of silent/offline STAs.
++ */
++void zte_wifi_note_sta_hw_active(u16 wcid, u8 vport, const u8 *mac)
++{
++	struct zx279133_eth *eth;
++	struct net_device *ndev, *br_dev;
++	unsigned long flags, now;
++	bool matched = false;
++
++	if (wcid >= ZX279133_WIFI_MAX_WCIDS ||
++	    vport < ZX279133_WIFI_VPORT_BASE ||
++	    vport > ZX279133_WIFI_VPORT_MAX ||
++	    !mac || !is_valid_ether_addr(mac))
++		return;
++
++	now = jiffies;
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	if (eth && READ_ONCE(eth->wifi_woe_hw_active)) {
++		struct zx279133_wifi_sta_entry *sta = &eth->wifi_stas[wcid];
++
++		spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++		if (sta->valid && sta->vport == vport &&
++		    ether_addr_equal(sta->mac, mac)) {
++			WRITE_ONCE(sta->last_hw_active, now);
++			matched = true;
++		}
++		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++
++		if (matched) {
++			ndev = zx279133_wifi_vport_ndev_rcu(eth, vport);
++			br_dev = ndev ? netdev_master_upper_dev_get_rcu(ndev) :
++					NULL;
++			if (br_dev) {
++				u16 vid = 0;
++
++				if (!br_vlan_enabled(br_dev) ||
++				    (!br_vlan_get_pvid_rcu(ndev, &vid) && vid > 0))
++					br_fdb_refresh_offload_rcu(br_dev, mac, vid);
++			}
++		}
++	}
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(zte_wifi_note_sta_hw_active);
+ 
+ bool zte_wifi_sta_is_hw_active(const u8 *mac, unsigned long max_age_jiffies)
+ {
+@@ -4111,7 +4161,7 @@
+ 	/* Step 3: pre_ssn -> CMD_FLUSH -> post_ssn -> CMD_DELETE + poll */
+ 	if (eth->wifi_reorder_enabled)
+ 		del_ret = zx279133_np_reorder_downgrade_ba_locked(
+-			eth, (u8)found_b, &hw_ssn, &have_ssn);
++			eth, (u8)found_b, &hw_ssn, &have_ssn, NULL, NULL);
+ 	else
+ 		del_ret = -ENODEV;
+ 
+@@ -4151,6 +4201,167 @@
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(zte_woe_ba_downgrade_to_sw);
++
++int zte_woe_ba_downgrade_to_sw_ex(u16 wcid, u8 vport, u8 tid,
++				  u16 *out_pre_ssn, u16 *out_post_ssn)
++{
++	struct zx279133_eth *eth;
++	struct zte_nppt *np;
++	struct zx279133_wifi_ba_entry bsnap;
++	unsigned long flags;
++	unsigned int b, found_b = ZTE_WOE_REORDER_MAX_BAIDS;
++	u16 sta_slot = ZX279133_WIFI_MAX_STA_SLOTS;
++	u16 pre_ssn = 0, post_ssn = 0;
++	u8 band_idx = 0;
++	u16 sta_tcf_qid = 0;
++	bool sta_has_slot = false, sta_alive = false, tid_reused = false;
++	bool have_pre_ssn = false, have_post_ssn = false, schedule_retry = false;
++	int del_ret = 0;
++
++	might_sleep();
++	if (out_pre_ssn)
++		*out_pre_ssn = U16_MAX;
++	if (out_post_ssn)
++		*out_post_ssn = U16_MAX;
++
++	if (wcid >= ZX279133_WIFI_MAX_WCIDS ||
++	    vport < ZX279133_WIFI_VPORT_BASE ||
++	    vport > ZX279133_WIFI_VPORT_MAX ||
++	    tid >= 8U)
++		return -EINVAL;
++
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	rcu_read_unlock();
++	if (!eth)
++		return -ENODEV;
++
++	np = READ_ONCE(eth->flow_offload);
++	if (!np)
++		return -ENODEV;
++	if (zte_nppt_begin(np))
++		return -ENODEV;
++
++	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++	for (b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
++		if (eth->wifi_bas[b].valid &&
++		    eth->wifi_bas[b].wcid == wcid &&
++		    eth->wifi_bas[b].vport == vport &&
++		    eth->wifi_bas[b].tid == tid) {
++			found_b = b;
++			break;
++		}
++	}
++	if (found_b >= ZTE_WOE_REORDER_MAX_BAIDS) {
++		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++		zte_nppt_end(np);
++		return -ENOENT;
++	}
++
++	bsnap = eth->wifi_bas[found_b];
++	eth->wifi_bas[found_b].valid = false;
++	eth->wifi_bas[found_b].dirty = false;
++	eth->wifi_bas[found_b].bar_dirty = false;
++	eth->wifi_bas[found_b].setup_pending = false;
++
++	if (!bsnap.hw_programmed) {
++		eth->wifi_bas[found_b].setup_retries = 0;
++		eth->wifi_bas[found_b].del_retries = 0;
++		if (eth->wifi_bas[found_b].dual_slot) {
++			eth->wifi_bas[found_b].dual_slot = false;
++			if (found_b + 1U < ZTE_WOE_REORDER_MAX_BAIDS)
++				eth->wifi_bas[found_b + 1U].companion_reserved =
++					false;
++		}
++		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++		zte_nppt_end(np);
++		return -ENOENT;
++	}
++
++	if (bsnap.wcid < ZX279133_WIFI_MAX_WCIDS &&
++	    (eth->wifi_stas[bsnap.wcid].valid ||
++	     eth->wifi_stas[bsnap.wcid].hw_programmed) &&
++	    eth->wifi_stas[bsnap.wcid].vport == bsnap.vport &&
++	    eth->wifi_stas[bsnap.wcid].sta_slot < ZX279133_WIFI_MAX_STA_SLOTS) {
++		sta_slot = eth->wifi_stas[bsnap.wcid].sta_slot;
++		band_idx = eth->wifi_stas[bsnap.wcid].band_idx;
++		sta_tcf_qid = eth->wifi_stas[bsnap.wcid].tcf_qid;
++		sta_alive = eth->wifi_stas[bsnap.wcid].valid;
++		sta_has_slot = true;
++	}
++	if (sta_alive) {
++		unsigned int k;
++
++		for (k = 0; k < ZTE_WOE_REORDER_MAX_BAIDS; k++) {
++			if (k == found_b)
++				continue;
++			if (eth->wifi_bas[k].valid &&
++			    eth->wifi_bas[k].hw_programmed &&
++			    eth->wifi_bas[k].wcid == bsnap.wcid &&
++			    eth->wifi_bas[k].vport == bsnap.vport &&
++			    eth->wifi_bas[k].tid == bsnap.tid) {
++				tid_reused = true;
++				break;
++			}
++		}
++	}
++	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++
++	/* Step 1: disable HW reorder ingress in SDT 0x67 first */
++	if (sta_has_slot && !tid_reused)
++		(void)zx279133_np_wltbl_tid_write_locked(
++			eth, sta_slot * 8U + (bsnap.tid & 7U),
++			band_idx, sta_alive ? sta_tcf_qid : 0U, 0, false,
++			sta_alive);
++	/* Step 2: clear SDT 0x66 BAID reverse map */
++	(void)zx279133_np_wltbl_baid_update_locked(
++		eth, (u8)found_b, bsnap.wcid, bsnap.vport, bsnap.tid, false);
++	/* Step 3: pre_ssn -> CMD_FLUSH -> post_ssn -> CMD_DELETE + poll */
++	if (eth->wifi_reorder_enabled)
++		del_ret = zx279133_np_reorder_downgrade_ba_locked(
++			eth, (u8)found_b, &pre_ssn, &have_pre_ssn,
++			&post_ssn, &have_post_ssn);
++	else
++		del_ret = -ENODEV;
++
++	/* Step 4: release BAID (and dual-slot companion) back to pool */
++	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++	if (!del_ret) {
++		eth->wifi_bas[found_b].del_retries = 0;
++		eth->wifi_bas[found_b].setup_retries = 0;
++		if (!eth->wifi_bas[found_b].valid &&
++		    !eth->wifi_bas[found_b].dirty) {
++			eth->wifi_bas[found_b].hw_programmed = false;
++			eth->wifi_bas[found_b].setup_pending = false;
++			eth->wifi_bas[found_b].bar_dirty = false;
++			if (eth->wifi_bas[found_b].dual_slot) {
++				eth->wifi_bas[found_b].dual_slot = false;
++				if (found_b + 1U < ZTE_WOE_REORDER_MAX_BAIDS)
++					eth->wifi_bas[found_b + 1U].companion_reserved =
++						false;
++			}
++		}
++	} else if (!eth->wifi_bas[found_b].valid) {
++		/* Hand off timed-out delete to wifi_sta_work retry/force path */
++		eth->wifi_bas[found_b].dirty = true;
++		schedule_retry = true;
++	}
++	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++
++	zte_nppt_end(np);
++
++	if (schedule_retry)
++		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work,
++				 msecs_to_jiffies(2));
++	if (del_ret)
++		return del_ret;
++	if (out_pre_ssn)
++		*out_pre_ssn = have_pre_ssn ? pre_ssn : U16_MAX;
++	if (out_post_ssn)
++		*out_post_ssn = have_post_ssn ? post_ssn : U16_MAX;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zte_woe_ba_downgrade_to_sw_ex);
+ 
+ void zte_woe_ba_delete(u16 wcid, u8 vport, u8 tid)
+ {
+diff --git a/drivers/net/ethernet/zte/zx279133-wifi.h b/drivers/net/ethernet/zte/zx279133-wifi.h
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -240,7 +240,9 @@
+ int zx279133_np_reorder_ba_query(struct zx279133_eth *eth, u8 baid, u16 *ssn,
+ 				 bool *valid);
+ int zx279133_np_reorder_downgrade_ba_locked(struct zx279133_eth *eth, u8 baid,
+-					    u16 *out_ssn, bool *out_vld);
++					    u16 *out_pre_ssn, bool *out_pre_vld,
++					    u16 *out_post_ssn,
++					    bool *out_post_vld);
+ int zx279133_np_reorder_bar_ssn_sync(struct zx279133_eth *eth, u8 baid,
+ 				     u16 ssn);
+ #ifdef CONFIG_DEBUG_FS
