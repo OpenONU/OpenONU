@@ -1,0 +1,19 @@
+--- a/drivers/net/ethernet/zte/zx279133-seddr.c
++++ b/drivers/net/ethernet/zte/zx279133-seddr.c
+@@ -659,16 +659,4 @@
+ 	zx279133_seddr_sdt_bind(eth, ZTE_SEDDR_SDT_FLOW_QOS,
+ 				ZTE_SEDDR_SDT36_OFFSET, true);
+ 
+-	mutex_lock(&zx279133_seddr_dev_lock);
+-	if (!zx279133_seddr_singleton_eth) {
+-		ret = misc_register(&zx279133_seddr_miscdev);
+-		if (ret) {
+-			mutex_unlock(&zx279133_seddr_dev_lock);
+-			return dev_err_probe(eth->dev, ret,
+-					     "failed to register /dev/zx279133-seddr\n");
+-		}
+-		zx279133_seddr_singleton_eth = eth;
+-	}
+-	mutex_unlock(&zx279133_seddr_dev_lock);
+-
+ 	ret = devm_add_action_or_reset(eth->dev, zx279133_seddr_cleanup_action, eth);

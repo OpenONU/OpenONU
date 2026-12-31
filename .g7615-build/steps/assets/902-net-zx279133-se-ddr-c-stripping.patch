@@ -1,0 +1,418 @@
+diff --git a/drivers/net/ethernet/zte/Makefile b/drivers/net/ethernet/zte/Makefile
+index 9c77fce..4f91fac 100644
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -13,7 +13,7 @@ npu-y := zx279133-main.o zx279133-tm.o zx279133-np.o zx279133-idm.o \
+ 	       zx279133-ptp.o zx279133-usb.o zx279133-mcast.o
+ 
+ npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o \
+-	 zx279133-seddr.o zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o \
++	 zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o \
+ 	 zx279133-fttr.o
+ 
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index a6796ab..d83b4d6 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1835,49 +1835,6 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, -ENOMEM,
+ 				     "failed to map IDM reserved memory\n");
+ 	dev_info(dev, "NPU probe: MMIO and reserved-memory resources mapped\n");
+-	{
+-		struct device_node *seddr_np;
+-		struct reserved_mem *seddr_rmem;
+-		int seddr_idx;
+-
+-		seddr_idx = of_property_match_string(dev->of_node,
+-						     "memory-region-names",
+-						     "se-ddr");
+-		if (seddr_idx < 0)
+-			seddr_idx = 3;
+-		seddr_np = of_parse_phandle(dev->of_node, "memory-region",
+-					    seddr_idx);
+-		if (seddr_np) {
+-			seddr_rmem = of_reserved_mem_lookup(seddr_np);
+-			of_node_put(seddr_np);
+-			if (!seddr_rmem ||
+-			    seddr_rmem->size < ZTE_SEDDR_REQUIRED_SIZE ||
+-			    !IS_ALIGNED(seddr_rmem->base, SZ_4K) ||
+-			    !IS_ALIGNED(seddr_rmem->size, SZ_4K) ||
+-			    seddr_rmem->base > U32_MAX ||
+-			    ZTE_SEDDR_REQUIRED_SIZE - 1 > U32_MAX - seddr_rmem->base) {
+-				dev_warn(dev, "ignoring invalid se-ddr region; using 0-extra-RAM SRAM SQM\n");
+-			} else {
+-				eth->se_ddr_base = seddr_rmem->base;
+-				eth->se_ddr_size = ZTE_SEDDR_REQUIRED_SIZE;
+-				eth->se_ddr_mem = devm_ioremap_wc(dev, eth->se_ddr_base,
+-								  eth->se_ddr_size);
+-				if (!eth->se_ddr_mem) {
+-					eth->se_ddr_base = 0;
+-					eth->se_ddr_size = 0;
+-					dev_warn(dev, "se-ddr ioremap_wc failed; using 0-extra-RAM SRAM SQM\n");
+-				} else {
+-					ret = zx279133_seddr_init_once(eth);
+-					if (ret)
+-						return ret;
+-					dev_info(dev, "SE-DDR 32 MiB accelerator mapped at %pa\n",
+-						 &eth->se_ddr_base);
+-				}
+-			}
+-		} else {
+-			dev_info(dev, "no se-ddr memory-region in DTB; running in 0-extra-RAM SRAM SQM mode\n");
+-		}
+-	}
+ 	eth->pon_route = syscon_regmap_lookup_by_phandle(dev->of_node,
+ 							 "zte,pon-route");
+ 	if (IS_ERR(eth->pon_route))
+diff --git a/drivers/net/ethernet/zte/zx279133-meter.c b/drivers/net/ethernet/zte/zx279133-meter.c
+index 250266a..1548c86 100644
+--- a/drivers/net/ethernet/zte/zx279133-meter.c
++++ b/drivers/net/ethernet/zte/zx279133-meter.c
+@@ -203,7 +203,6 @@ int zx279133_meter_put(struct zx279133_meter_pool *p,
+ 	m->used = false;
+ 	if (p->active_buckets)
+ 		p->active_buckets--;
+-	WRITE_ONCE(eth->seddr_plcr_active, p->active_buckets);
+ 	return 0;
+ }
+ 
+@@ -441,7 +440,6 @@ static int meter_get(struct zx279133_meter_pool **pool,
+ 	m->uncertain = false;
+ 	profile->refs++;
+ 	p->active_buckets++;
+-	WRITE_ONCE(eth->seddr_plcr_active, p->active_buckets);
+ 
+ 	if (profile->refs == 1) {
+ 		p->active_profiles++;
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 786ced2..a52bc86 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -9651,11 +9651,6 @@ int zx279133_np_prepare(struct zx279133_eth *eth)
+ 			ret);
+ 		return ret;
+ 	}
+-	ret = zx279133_seddr_prepare(eth);
+-	if (ret) {
+-		dev_err(eth->dev, "NP init: SE-DDR setup failed: %d\n", ret);
+-		return ret;
+-	}
+ 	dev_info(eth->dev, "NP init: SE table descriptors done\n");
+ 
+ 	dev_info(eth->dev, "NP init: statistics tables begin\n");
+@@ -9748,7 +9743,6 @@ err_nppu_early_restore:
+ 	zx279133_spa_restore(eth);
+ 	zx279133_ppu_cluster_runtime_restore(eth);
+ 	zx279133_ppu_mcode_restore(eth);
+-	zx279133_seddr_restore(eth);
+ 	return ret;
+ }
+ 
+@@ -9765,7 +9759,6 @@ void zx279133_np_restore(struct zx279133_eth *eth)
+ 	zx279133_spa_restore(eth);
+ 	zx279133_ppu_cluster_runtime_restore(eth);
+ 	zx279133_ppu_mcode_restore(eth);
+-	zx279133_seddr_restore(eth);
+ }
+ 
+ /* Native control uses the same windows and serialization as the live driver.
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
+index e5cc5ba..c5871a0 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -399,8 +399,6 @@ int zx279133_flow_offload_reset(struct zx279133_eth *eth)
+ 	if (!ret)
+ 		ret = !eth->hardware_prepared && zx279133_meter_active(np->meters) ?
+ 			-EBUSY : zx279133_meter_drain(np->meters, eth);
+-	if (!ret)
+-		zx279133_seddr_flow_qos_reset(eth);
+ 	if (np->mcast) {
+ 		int mcast_ret = zx279133_mcast_reap_locked(np->mcast,
+ 							   eth->hardware_prepared);
+@@ -4846,33 +4844,12 @@ u8 zte_nppt_qos_default_qmask(struct zte_nppt *np)
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_qos_default_qmask);
+ 
+-u32 zte_nppt_seddr_mb(struct zte_nppt *np)
+-{
+-	return np && np->eth ? (u32)(np->eth->se_ddr_size >> 20) : 0U;
+-}
+-EXPORT_SYMBOL_GPL(zte_nppt_seddr_mb);
+-
+-void zte_nppt_seddr_port_hint_set(struct zte_nppt *np, u16 dport, u8 hint)
+-{
+-	if (np && np->eth)
+-		zx279133_seddr_port_hint_set(np->eth, dport, hint);
+-}
+-EXPORT_SYMBOL_GPL(zte_nppt_seddr_port_hint_set);
+-
+-void zte_nppt_seddr_flow_qos_sync(struct zte_nppt *np, u16 slot,
+-				  u8 queue, u16 plcr_id, bool valid)
+-{
+-	if (np && np->eth)
+-		zx279133_seddr_flow_qos_sync(np->eth, slot, queue, plcr_id, valid);
+-}
+-EXPORT_SYMBOL_GPL(zte_nppt_seddr_flow_qos_sync);
+-
+ u64 zte_nppt_seddr_port_hits(struct zte_nppt *np)
+ {
+ 	return np && np->eth ? atomic64_read(&np->eth->rx_sqm_port_hints) : 0ULL;
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_seddr_port_hits);
+ 
+ bool zte_nppt_wan_mac_admitted(struct zte_nppt *np, const u8 *mac)
+ {
+ 	return np && np->eth ? zx279133_wan_mac_admitted(np->eth, mac) : false;
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index 1edc84f..90ee745 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -1993,7 +1993,7 @@ static int zx279133_flow_update_qos_inplace(struct zx279133_flow_offload *offloa
+ 	u32 ikey[ZX279133_FAST_IKEY_SIZE / sizeof(u32)];
+ 	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
+ 	unsigned int table_words;
+-	bool same_police, seddr_synced = false;
++	bool same_police;
+ 	int ret;
+ 
+ 	same_police = peer->spec.data.police_set == new_spec->data.police_set &&
+@@ -2050,14 +2050,6 @@ static int zx279133_flow_update_qos_inplace(struct zx279133_flow_offload *offloa
+ 			if (ret)
+ 				goto err_put_new_meter;
+ 		}
+-		zte_nppt_seddr_flow_qos_sync(
+-			offload->np, peer->ikey,
+-			new_spec->data.egress_queue,
+-			new_spec->data.police_set ?
+-				new_spec->data.meter_flow_id : 0,
+-			true);
+-		dma_wmb();
+-		seddr_synced = true;
+ 		memcpy(ikey, fast, sizeof(ikey));
+ 		ret = zte_nppt_ikey_write(offload->np, peer->ikey, ikey);
+ 		if (ret) {
+@@ -2101,15 +2093,6 @@ err_restore_table:
+ 						ARRAY_SIZE(ikey) * 2);
+ 	}
+ err_put_new_meter:
+-	if (seddr_synced && !peer->full) {
+-		zte_nppt_seddr_flow_qos_sync(
+-			offload->np, peer->ikey,
+-			peer->spec.data.egress_queue,
+-			peer->spec.data.police_set ?
+-				peer->spec.data.meter_flow_id : 0,
+-			true);
+-		dma_wmb();
+-	}
+ 	if (!same_police && new_meter) {
+ 		if (zte_nppt_meter_put(offload->np, new_meter))
+ 			zte_nppt_meter_abandon(offload->np, new_meter);
+@@ -2651,14 +2634,6 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 			goto out_clear_ikey;
+ 		}
+ 	}
+-	if (!entry->full) {
+-		zte_nppt_seddr_flow_qos_sync(
+-			offload->np, entry->ikey, entry->spec.data.egress_queue,
+-			entry->spec.data.police_set ?
+-				entry->spec.data.meter_flow_id : 0,
+-			true);
+-		dma_wmb();
+-	}
+ 	table_words = full ? ARRAY_SIZE(table) : ARRAY_SIZE(ikey) * 2;
+ 	ret = zx279133_flow_table_write(offload, entry, table, table_words);
+ 	if (ret) {
+@@ -2709,8 +2684,6 @@ out_clear_ikey:
+ 	if (entry->host && zte_nppt_host_put(offload->np, entry->host))
+ 		dev_warn(offload->dev, "Host cleanup retained a hardware resource\n");
+ 	if (!full) {
+-		zte_nppt_seddr_flow_qos_sync(offload->np, entry->ikey, 0, 0,
+-					     false);
+ 		memset(ikey, 0, sizeof(ikey));
+ 		zte_nppt_ikey_write(offload->np, entry->ikey, ikey);
+ 	}
+@@ -2769,8 +2742,6 @@ zx279133_flow_entry_hw_clear(struct zx279133_flow_offload *offload,
+ 		ret = zte_nppt_ikey_write(offload->np, entry->ikey, ikey);
+ 		if (ret)
+ 			return ret;
+-		zte_nppt_seddr_flow_qos_sync(offload->np, entry->ikey, 0, 0,
+-					     false);
+ 	}
+ 
+ 	return 0;
+@@ -2813,8 +2784,6 @@ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
+ 		entry->stale = true;
+ 		return ret;
+ 	}
+-	if (!entry->full)
+-		zte_nppt_seddr_flow_qos_sync(offload->np, entry->ikey, 0, 0, false);
+ 	/* Invalidate before the final read, retaining its index until settled. */
+ 	if (stats || retire || entry->stat_group) {
+ 		ret = zx279133_flow_counter_collect(offload, entry,
+@@ -3837,10 +3806,8 @@ static struct zte_nppt *zx279133_sqm_active_np;
+ 
+ static void zx279133_sqm_hw_sync_port_hint(u16 port, u8 hint)
+ {
+-	struct zte_nppt *np = READ_ONCE(zx279133_sqm_active_np);
+-
+-	if (np)
+-		zte_nppt_seddr_port_hint_set(np, port, hint);
++	(void)port;
++	(void)hint;
+ }
+ 
+ static u32 zx279133_sqm_hw_cap_buckets_max(void)
+@@ -3850,24 +3817,16 @@ static u32 zx279133_sqm_hw_cap_buckets_max(void)
+ 	return np ? zte_nppt_meter_flow_capacity(np) : 32U;
+ }
+ 
+-static u32 zx279133_sqm_hw_seddr_mb(void)
+-{
+-	struct zte_nppt *np = READ_ONCE(zx279133_sqm_active_np);
+-
+-	return np ? zte_nppt_seddr_mb(np) : 0U;
+-}
+-
+ static u64 zx279133_sqm_hw_port_hits(void)
+ {
+ 	struct zte_nppt *np = READ_ONCE(zx279133_sqm_active_np);
+ 
+ 	return np ? zte_nppt_seddr_port_hits(np) : 0ULL;
+ }
+ 
+ static const struct nf_sqm_hw_accel_ops zx279133_sqm_hw_ops = {
+ 	.sync_port_hint		= zx279133_sqm_hw_sync_port_hint,
+ 	.cap_buckets_max	= zx279133_sqm_hw_cap_buckets_max,
+-	.seddr_mb		= zx279133_sqm_hw_seddr_mb,
+ 	.port_hw_hits		= zx279133_sqm_hw_port_hits,
+ };
+ 
+diff --git a/drivers/net/ethernet/zte/zx279133-qos.c b/drivers/net/ethernet/zte/zx279133-qos.c
+index d6862ec..d38e79b 100644
+--- a/drivers/net/ethernet/zte/zx279133-qos.c
++++ b/drivers/net/ethernet/zte/zx279133-qos.c
+@@ -1212,7 +1212,7 @@ void zx279133_qos_fill_status(struct zx279133_eth *eth,
+ 		if (READ_ONCE(qos_split_enabled))
+ 			st->flags |= ZTE_NPU_QOS_F_QUEUE_SPLIT;
+ 	}
+-	st->seddr_mb = (u32)(eth->se_ddr_size >> 20);
++	st->seddr_mb = 0U;
+ 	st->plcr_buckets = eth->ppu_sqm_ext_active ? 2028U : 32U;
+ 	st->shaper_count = 0;
+ 	st->sched_count = 0;
+@@ -1355,7 +1355,7 @@ static ssize_t npu_qos_show(struct device *dev, struct device_attribute *attr,
+ 	len = sysfs_emit(buf,
+ 			 "version=2 enabled=%u seddr_mb=%u plcr_buckets=%u rate_unit=kbps cap_unit=raw full_sqm=1\n",
+ 			 READ_ONCE(experimental_sqm),
+-			 (u32)(eth->se_ddr_size >> 20),
++			 0U,
+ 			 eth->ppu_sqm_ext_active ? 2028U : 32U);
+ 	for (p = 0; p < ARRAY_SIZE(eth->qos.policy); p++) {
+ 		ndev = zx279133_qos_slot_ndev(eth, p);
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index d740557..a8b1c34 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -23,7 +23,6 @@
+ #include "zx279133-wifi.h"
+ #include "zx279133-usb.h"
+ #include "zx279133-qos.h"
+-#include "zx279133-seddr.h"
+ 
+ /*
+  * Unified 4-Zone PPU Instruction SRAM Layout v3.0 (ZFP: ZWRT FastPath, 0xef1d7647):
+@@ -1300,23 +1299,7 @@ struct zx279133_eth {
+ 	phys_addr_t idm_base;
+ 	phys_addr_t idm_size;
+ 	void __iomem *idm_mem;
+-	phys_addr_t se_ddr_base;
+-	phys_addr_t se_ddr_size;
+-	void __iomem *se_ddr_mem;
+-	u32 se_ddr_smmu1_saved;
+-	u64 seddr_active_sdt_mask;
+-	u32 seddr_telemetry_seq;
+-	u32 seddr_plcr_active;
+ 	atomic64_t rx_sqm_port_hints;
+-	struct delayed_work seddr_telemetry_work;
+-	struct {
+-		u32 slice_offset;
+-		bool row_32b;
+-		bool valid;
+-	} seddr_sdt_entries[128];
+-	DECLARE_BITMAP(seddr_flow_qos_bitmap, 4096);
+-	bool se_ddr_prepared;
+-	bool se_ddr_stopping;
+ 	bool ppu_sqm_ext_loaded;
+ 	bool ppu_sqm_ext_active;
+ 	struct page_pool *rx_page_pool;
+diff --git a/include/linux/zte_nppt_offload.h b/include/linux/zte_nppt_offload.h
+index 9d66eac..a19e703 100644
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -193,11 +193,7 @@ void zte_nppt_host_watch(struct zte_nppt *np, u8 slot, const u8 *mac);
+ bool zte_nppt_sqm_enabled(struct zte_nppt *np);
+ bool zte_nppt_qos_split_enabled(struct zte_nppt *np);
+ u8 zte_nppt_qos_default_qmask(struct zte_nppt *np);
+-u32 zte_nppt_seddr_mb(struct zte_nppt *np);
+-void zte_nppt_seddr_port_hint_set(struct zte_nppt *np, u16 dport, u8 hint);
+-void zte_nppt_seddr_flow_qos_sync(struct zte_nppt *np, u16 slot,
+-				  u8 queue, u16 plcr_id, bool valid);
+ u64 zte_nppt_seddr_port_hits(struct zte_nppt *np);
+ bool zte_nppt_wan_mac_admitted(struct zte_nppt *np, const u8 *mac);
+ 
+ struct zte_npu_qos_status;
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+index 2af88c7..9938fa3 100644
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -646,7 +646,6 @@ int nf_flow_sqm_rule_actions(struct net *net, const struct flow_offload *flow,
+ struct nf_sqm_hw_accel_ops {
+ 	void (*sync_port_hint)(u16 port, u8 hint);
+ 	u32 (*cap_buckets_max)(void);
+-	u32 (*seddr_mb)(void);
+ 	u64 (*port_hw_hits)(void);
+ };
+ 
+diff --git a/net/netfilter/nf_flow_table_sqm.c b/net/netfilter/nf_flow_table_sqm.c
+index 4776055..c4c562e 100644
+--- a/net/netfilter/nf_flow_table_sqm.c
++++ b/net/netfilter/nf_flow_table_sqm.c
+@@ -622,19 +622,6 @@ static u32 nf_sqm_hw_cap_limit(void)
+ 	return lim;
+ }
+ 
+-static u32 nf_sqm_hw_seddr_mb(void)
+-{
+-	const struct nf_sqm_hw_accel_ops *ops;
+-	u32 mb = 0;
+-
+-	rcu_read_lock();
+-	ops = rcu_dereference(nf_sqm_hw_ops);
+-	if (ops && ops->seddr_mb)
+-		mb = ops->seddr_mb();
+-	rcu_read_unlock();
+-	return mb;
+-}
+-
+ static void nf_sqm_local_clock_raw(s32 tz_offset_min, s64 *out_day,
+ 				   u16 *out_wday, u32 *out_min, u16 *out_slot48,
+ 				   bool *out_clock_valid)
+@@ -6142,7 +6129,7 @@ int nf_flow_sqm_seq_show(struct seq_file *seq, void *v)
+ 		   sqm->whitelist_count, sqm->ports_used,
+ 		   active_p2p, sqm->policy_gen,
+ 		   sqm->cap_active_count, sqm->cap_hw_dirs_used,
+-		   nf_sqm_hw_cap_limit(), nf_sqm_hw_seddr_mb());
++		   nf_sqm_hw_cap_limit(), 0U);
+ 
+ 	seq_printf(seq,
+ 		   "counters dpi_bt_handshake=%llu dpi_bt_dht=%llu "
+@@ -7536,7 +7523,7 @@ int nf_flow_sqm_fill_snap(struct net *net, struct nf_sqm_snap_kreq *kreq)
+ 	kreq->flow_caps = sqm->cap_active_count;
+ 	kreq->cap_buckets = sqm->cap_hw_dirs_used;
+ 	kreq->cap_buckets_max = nf_sqm_hw_cap_limit();
+-	kreq->seddr_mb = nf_sqm_hw_seddr_mb();
++	kreq->seddr_mb = 0U;
+ 	kreq->probes_max = NF_SQM_MAX_HW_PROBES;
+ 	kreq->custom_rules = sqm->custom_domains_count + sqm->custom_sigs_count;
+ 	kreq->ds_bt_rate_kbps = div_u64(sqm->ds_bt_rate_bytes_ps * 8ULL, 1000ULL);

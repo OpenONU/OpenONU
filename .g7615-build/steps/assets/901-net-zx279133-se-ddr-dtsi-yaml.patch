@@ -1,0 +1,53 @@
+diff --git a/Documentation/devicetree/bindings/net/zte,zx279133-nppt.yaml b/Documentation/devicetree/bindings/net/zte,zx279133-nppt.yaml
+index 7d5d066..7a8617d 100644
+--- a/Documentation/devicetree/bindings/net/zte,zx279133-nppt.yaml
++++ b/Documentation/devicetree/bindings/net/zte,zx279133-nppt.yaml
+@@ -85,20 +85,16 @@ properties:
+       - const: mac-wclk
+ 
+   memory-region:
+-    minItems: 3
+     items:
+       - description: Reserved packet-buffer memory owned by the BMU
+       - description: Reserved DDR hash-table memory owned by the search engine
+       - description: Reserved descriptor memory owned by the IDM
+-      - description: Optional 32 MiB reserved DDR region owned by SE SMMU1
+ 
+   memory-region-names:
+-    minItems: 3
+     items:
+       - const: bmu
+       - const: se-hash
+       - const: idm
+-      - const: se-ddr
+ 
+   pcs-handle:
+     maxItems: 1
+diff --git a/arch/arm64/boot/dts/zte/zx279132-xgpon-onu.dtsi b/arch/arm64/boot/dts/zte/zx279132-xgpon-onu.dtsi
+index 0c800e4..7d48cc9 100644
+--- a/arch/arm64/boot/dts/zte/zx279132-xgpon-onu.dtsi
++++ b/arch/arm64/boot/dts/zte/zx279132-xgpon-onu.dtsi
+@@ -58,12 +58,6 @@
+ 			no-map;
+ 		};
+ 
+-		/* Unified PON NPU SE-DDR window @ 0x91000000 (32 MiB). */
+-		se_ddr_reserved: buffer@91000000 {
+-			reg = <0x0 0x91000000 0x0 0x02000000>;
+-			no-map;
+-		};
+-
+ 		/* Protect OEM EL3 TrustZone / PSCI patch region (patch=9ef80000). */
+ 		secmon_reserved: buffer@9ef80000 {
+ 			reg = <0x0 0x9ef80000 0x0 0x01080000>;
+@@ -118,8 +112,8 @@
+ 	zte,primary-xmac = <1>;
+ 	zte,primary-hw-port = <6>;
+ 	memory-region = <&bmu_reserved>, <&se_hash_reserved>,
+-			<&idm_reserved>, <&se_ddr_reserved>;
+-	memory-region-names = "bmu", "se-hash", "idm", "se-ddr";
++			<&idm_reserved>;
++	memory-region-names = "bmu", "se-hash", "idm";
+ 	phy-mode = "2500base-x";
+ 	pcs-handle = <&xpcs1>;
+ 	phys = <&uni_serdes>;

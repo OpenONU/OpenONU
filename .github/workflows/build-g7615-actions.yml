@@ -1,0 +1,147 @@
+name: Build G7615 Custom (single profile, step-by-step patches)
+
+on:
+  push:
+    branches:
+      - g7615-r16plus
+  workflow_dispatch:
+
+concurrency:
+  group: g7615-r16plus
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Checkout baseline commit and apply ordered step scripts
+        run: |
+          # Copy build control files out of the worktree BEFORE checkout (they are not in the baseline tree)
+          mkdir -p /tmp/g7615-steps
+          cp -a .g7615-build/steps/. /tmp/g7615-steps/
+          cp .g7615-build/assertions.sh /tmp/g7615-assertions.sh 2>/dev/null || true
+          ls -l /tmp/g7615-steps/
+          for f in /tmp/g7615-steps/*.sh; do [ -f "$f" ] || { echo "NO STEP SCRIPTS FOUND"; exit 1; }; done
+          BASE="$(cat .g7615-build/base.txt | tr -d '[:space:]')"
+          echo "BASE=$BASE"
+          echo "BASE=$BASE" >> "$GITHUB_ENV"
+          git checkout --detach "$BASE"
+          git log -1 --format='%H %s'
+          for s in $(ls -1 /tmp/g7615-steps/*.sh | sort); do
+            echo "=== APPLY STEP: $(basename "$s") ==="
+            bash "$s"
+          done
+          [ -f /tmp/g7615-assertions.sh ] && bash /tmp/g7615-assertions.sh || true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang llvm lld dwarves flex bison g++ gawk gettext git \
+            libncurses-dev libssl-dev libelf-dev libdw-dev libzstd-dev zlib1g-dev \
+            python3-dev python3-setuptools python3-pyelftools swig rsync unzip \
+            wget curl file time xsltproc zstd xz-utils cmake ninja-build pkg-config \
+            cpio bc kmod libgnutls28-dev uuid-dev device-tree-compiler u-boot-tools
+          clang --version
+
+      - name: Feeds
+        run: |
+          ./scripts/feeds update -a
+          python3 scripts/patch-feeds.py --strict
+          ./scripts/feeds update -i
+          ./scripts/feeds install -a
+
+      - name: Configure single G7615 profile
+        run: |
+          {
+            echo "CONFIG_TARGET_zte=y"
+            echo "CONFIG_TARGET_zte_zx279133=y"
+            echo "CONFIG_TARGET_MULTI_PROFILE=y"
+            echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7615=y"
+            echo 'CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_g7615=""'
+            cat configs/zte.config
+            echo "CONFIG_PACKAGE_tailscale=y"
+          } > .config
+          make defconfig
+          grep -q '^CONFIG_LINUX_7_4=y$' .config
+          grep -q '^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7615=y$' .config
+          grep -q '^CONFIG_PACKAGE_kmod-zte-npu=y$' .config
+          grep -q '^CONFIG_PACKAGE_kmod-mt7915e=m$' .config
+          echo "CONFIG OK"
+
+      - name: Restore dl cache
+        id: cache-dl
+        uses: actions/cache/restore@v4
+        with:
+          path: dl
+          key: g7615-dl-v1
+
+      - name: Restore host tool and toolchain cache
+        id: cache-tc
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/hostpkg
+            staging_dir/toolchain-*
+          key: g7615-toolchain-v1-${{ github.run_number }}
+          restore-keys: |
+            g7615-toolchain-v1-
+
+      - name: Download source packages
+        run: |
+          make download -j8 || make download -j1 V=s
+          find dl -size -1024c -exec ls -l {} \;
+
+      - name: Save dl cache
+        if: steps.cache-dl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: dl
+          key: g7615-dl-v1
+
+      - name: Compile
+        run: |
+          env -u CI -u GITHUB_ACTIONS make -j$(nproc) || env -u CI -u GITHUB_ACTIONS make -j1 V=s
+
+      - name: Save host tool and toolchain cache
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/hostpkg
+            staging_dir/toolchain-*
+          key: g7615-toolchain-v1-${{ github.run_number }}
+
+      - name: Collect and publish release assets
+        run: |
+          mkdir -p out
+          find bin/targets/zte/zx279133 -maxdepth 1 -type f \
+            \( -name '*-squashfs-sysupgrade.bin' -o -name '*-initramfs.itb' \) \
+            -exec cp -v {} out/ \;
+          ls -lh out/
+          sha256sum out/* | tee out/SHA256SUMS.txt
+          echo "STEP_LIST=$(ls -1 /tmp/g7615-steps/*.sh 2>/dev/null | xargs -r -n1 basename | tr '\n' ' ')" >> "$GITHUB_ENV"
+
+      - name: Create public release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: g7615-custom-r${{ github.run_number }}
+          name: G7615 custom r16plus build #${{ github.run_number }}
+          body: |
+            Base: `${{ env.BASE }}` (see `.g7615-build/base.txt`)
+            Steps applied: ${{ env.STEP_LIST }}
+            Artifacts: single-profile `zte_g7615` sysupgrade + initramfs
+          files: |
+            out/*
